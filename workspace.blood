@@ -1,0 +1,12 @@
+// BloodGate workspace root manifest (Blood v0.0.28)
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "pkg/bloodgate.core",
+        "pkg/bloodgate.policy",
+        "pkg/bloodgate.journal",
+        "pkg/bloodgate.runtime",
+        "pkg/bloodgate.verify",
+        "apps/bloodgate"
+    ]
+}

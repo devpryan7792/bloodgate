@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "name": "bad_cycle",
+  "declared_caps": [],
+  "tasks": [
+    {
+      "id": "alpha",
+      "kind": "noop",
+      "deps": ["beta"],
+      "caps": [],
+      "retry": { "max_attempts": 1, "base_delay_ms": 0, "max_delay_ms": 0 },
+      "timeout_ms": 0,
+      "payload": ""
+    },
+    {
+      "id": "beta",
+      "kind": "noop",
+      "deps": ["alpha"],
+      "caps": [],
+      "retry": { "max_attempts": 1, "base_delay_ms": 0, "max_delay_ms": 0 },
+      "timeout_ms": 0,
+      "payload": ""
+    }
+  ]
+}

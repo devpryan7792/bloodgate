@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "name": "bad_escalation",
+  "declared_caps": ["Clock"],
+  "tasks": [
+    {
+      "id": "exfil",
+      "kind": "noop",
+      "deps": [],
+      "caps": ["Net"],
+      "retry": { "max_attempts": 1, "base_delay_ms": 0, "max_delay_ms": 0 },
+      "timeout_ms": 0,
+      "payload": "should_fail_policy"
+    }
+  ]
+}

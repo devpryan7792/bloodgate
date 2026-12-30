@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "name": "etl_minimal",
+  "declared_caps": ["Clock"],
+  "tasks": [
+    {
+      "id": "extract",
+      "kind": "noop",
+      "deps": [],
+      "caps": ["Clock"],
+      "retry": { "max_attempts": 2, "base_delay_ms": 50, "max_delay_ms": 200 },
+      "timeout_ms": 0,
+      "payload": "source=demo_records"
+    },
+    {
+      "id": "transform_a",
+      "kind": "transform",
+      "deps": ["extract"],
+      "caps": [],
+      "retry": { "max_attempts": 1, "base_delay_ms": 0, "max_delay_ms": 0 },
+      "timeout_ms": 0,
+      "payload": "mode=normalize"
+    },
+    {
+      "id": "transform_b",
+      "kind": "transform",
+      "deps": ["extract"],
+      "caps": [],
+      "retry": { "max_attempts": 1, "base_delay_ms": 0, "max_delay_ms": 0 },
+      "timeout_ms": 0,
+      "payload": "mode=aggregate"
+    },
+    {
+      "id": "emit",
+      "kind": "emit",
+      "deps": ["transform_a", "transform_b"],
+      "caps": ["Clock"],
+      "retry": { "max_attempts": 3, "base_delay_ms": 100, "max_delay_ms": 500 },
+      "timeout_ms": 0,
+      "payload": "target=summary"
+    }
+  ]
+}

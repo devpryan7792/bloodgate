@@ -1,0 +1,5 @@
+Package {
+    name: "bloodgate.policy"
+    caps: []
+    deps: [Dep { name: "bloodgate.core" }]
+}

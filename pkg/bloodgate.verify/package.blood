@@ -1,0 +1,10 @@
+Package {
+    name: "bloodgate.verify"
+    caps: []
+    test_caps: [.Fs, .Clock]
+    test_deps: [
+        Dep { name: "bloodgate.core" }
+        Dep { name: "bloodgate.policy" }
+        Dep { name: "bloodgate.journal", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "bloodgate.core"
+    caps: []
+    deps: []
+}

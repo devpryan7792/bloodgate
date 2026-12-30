@@ -1,0 +1,7 @@
+{
+  "name": "strict_default",
+  "ceiling": ["Clock"],
+  "denied_task_kinds": ["shell", "exec", "net_raw"],
+  "max_tasks": 128,
+  "max_attempts_per_task": 5
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "bloodgate.runtime"
+    caps: [.Fs, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bloodgate.core" }
+        Dep { name: "bloodgate.policy" }
+        Dep { name: "bloodgate.journal", caps: [.Fs] }
+    ]
+}

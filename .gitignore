@@ -1,0 +1,27 @@
+# Blood build artifacts & caches
+.blood/
+blood-cache/
+build/
+dist/
+target/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.wasm
+*.ll
+*.ir
+
+# Local runtime state & WAL logs
+*.wal
+*.wal.tmp
+.bloodgate-state/
+tmp/
+
+# Editor / OS
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
