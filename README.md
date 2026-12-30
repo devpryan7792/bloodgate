@@ -5,7 +5,7 @@
 **A deterministic, capability-sandboxed DAG workflow engine written in Blood.**<br>
 Compile-time capability ceilings, crash-recoverable append-only replay, and exhaustively model-checked state transitions — the userspace companion to [Kurogane](https://github.com/devpryan7792/kurogane).
 
-![Status](https://img.shields.io/badge/status-blueprint%20%2F%20pre--alpha-orange)
+![Status](https://img.shields.io/badge/status-v0.1.0-brightgreen)
 ![Blood](https://img.shields.io/badge/Blood-v0.0.28-crimson)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -95,14 +95,35 @@ blood --version
 ls -la ~/.config/opencode/skills/blood/SKILL.md
 ```
 
-Once `M0` is scaffolded (see [docs/INTERN_GUIDE.md](docs/INTERN_GUIDE.md)):
+Build, test, and run (see [docs/INTERN_GUIDE.md](docs/INTERN_GUIDE.md) for the milestone history):
 
 ```bash
 blood check
 blood test
 blood lint
 blood build apps/bloodgate -o build/bloodgate
-./build/bloodgate validate examples/etl_minimal.json
+
+./build/bloodgate validate examples/etl_minimal.json            # exit 0
+./build/bloodgate validate examples/bad_cycle.json              # exit 3
+./build/bloodgate validate examples/bad_escalation.json         # exit 4
+./build/bloodgate plan examples/etl_minimal.json --policy examples/policy_strict.json
+./build/bloodgate run examples/etl_minimal.json --wal run.wal --run-id run-01
+./build/bloodgate replay examples/etl_minimal.json --wal run.wal
+./build/bloodgate inspect run.wal
+scripts/smoke.sh                                                # full exit-code matrix (0-6)
+```
+
+Sample `plan` output:
+
+```text
+workflow : etl_minimal (schema v1, 4 tasks)
+policy   : strict_default (ceiling: [Clock])
+order    :
+  1. extract [caps: Clock] deps: - retry: 2
+  2. transform_a [caps: none] deps: extract retry: 1
+  3. transform_b [caps: none] deps: extract retry: 1
+  4. emit [caps: Clock] deps: transform_a, transform_b retry: 3
+status   : VALID
 ```
 
 ---

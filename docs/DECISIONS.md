@@ -41,8 +41,35 @@ Record every major design choice and trade-off here. Add a new ADR whenever you 
 * **Consequences:** Every run is 100% reproducible across Linux/macOS/CI; zero subprocess security holes in v1.
 
 ## ADR-007: Verify `std.Json` Enum Shape & `Fs.sync` Support During Implementation
-* **Status:** Open (resolve in `M1` & `M3`)
+* **Status:** Accepted (resolved in M1 & M3)
 * **Context:** Two pre-alpha Blood `v0.0.28` details should be confirmed directly against the compiler rather than assumed:
   1. Exact wire encoding emitted by `@derive(std.Json)` for enums (`Cap`, `WalEvent`) — update `examples/*.json` in `M1` if needed.
   2. Whether `std.sys.Fs` exposes an `fsync`/sync primitive in `v0.0.28` — document process-crash vs. power-loss durability accurately in `M3`.
 * **Decision:** Record verified results directly under this ADR when `M1` and `M3` complete.
+* **Resolution (verified by probe programs against the real compiler):**
+  1. `@derive(std.Json)` encodes unit variants as bare strings (`"Clock"`) and struct variants as `{"Variant": { ...fields }}` — exactly the shapes already used in `examples/*.json` and `REPLAY_AND_WAL.md`. No example changes were needed.
+  2. `std.sys.Fs` exposes `sync(fd, std.os.SyncMode.Stable)` (Linux `fsync`) and durable atomic `write` (temp file + fsync + rename). WAL appends therefore `fsync` after every frame (power-loss durable, INV-3), and torn-tail truncation rewrites via the durable atomic write.
+
+## ADR-008: Linear Arena Lookup Instead of `std.SecureMap` in `bloodgate.core`
+* **Status:** Accepted (M1)
+* **Context:** `DESIGN.md`/`ARCHITECTURE.md` prescribe `std.SecureMap<str, u64>` for `id_to_idx`. Verified against v0.0.28: `std.SecureMap.new` has signature `needs { std.sys.Random } fails { std.sys.IoError }`, which would force `.Random` into the pure `caps: []` core package and break its zero-host-access boundary. `SecureMap.with_key(SipKey.from_bytes(...))` is pure but uses a fixed, source-visible key, defeating the HashDoS resistance that motivated `SecureMap`.
+* **Decision:** `Dag` stores tasks in a flat arena `Vec<TaskSpec>` and resolves ids by linear scan (`task_index`). No hash map is consulted at all, so there is no hash-flooding surface; lookup is O(V), validation O(V + E) for the bounded workflows the policy gate admits (default `max_tasks = 128`).
+* **Consequences:** Strictly worse asymptotics for very large specs validated without a policy gate (quadratic in task count). Acceptable for v1; revisit if `max_tasks` defaults grow. `bloodgate.core` stays pure and Wasm-ready.
+
+## ADR-009: Plain Functions Over `std.sys` Services Instead of Custom Service Layers
+* **Status:** Accepted (M3/M4)
+* **Context:** `DESIGN.md` sketches custom `WalStore` and `TaskHandler` services with production/test layers. In v0.0.28 a custom service needs trait + layer definitions per implementation, multiplying boilerplate for two implementations each (Fs/MemFs, Builtin/Scripted).
+* **Decision:** Implement the same boundaries as plain functions with narrow `needs` rows: `bloodgate.journal` functions take `needs { std.sys.Fs }` (tests provide `std.sys.MemFs`), the runner takes `needs { std.sys.Fs, std.sys.Clock }`, and task execution is the pure `exec_task` dispatch over the built-in kinds. Capability enforcement is identical — the compiler still refuses any package whose `caps` do not cover its `needs`.
+* **Consequences:** Less abstraction, same least-privilege guarantees. Swapping in a user-defined handler service later (v2) does not change the WAL or snapshot contracts.
+
+## ADR-010: Virtual-Time Retry Stepping Instead of Sleeping
+* **Status:** Accepted (M4)
+* **Context:** With `std.sys.Clock.Fixed` (all-zero) or a real host clock, a runner that sleeps until `ready_at_ms` either busy-loops forever (fixed clock never advances) or makes live runs take wall-clock backoff time, breaking test determinism/speed.
+* **Decision:** The runner maintains a virtual clock starting at `Clock.now()` (converted ns→ms). When no task is ready but retries are pending, virtual time fast-forwards to the earliest `ready_at_ms` and records it in the next events. No sleeping occurs in v1.
+* **Consequences:** Runs are instantaneous and bit-for-bit reproducible under any clock layer; `ready_at_ms` semantics are preserved exactly, so a future sleeping mode can reuse the same WAL records.
+
+## ADR-011: Manual CLI Argument Parsing Instead of `@derive(cli.Command)`
+* **Status:** Accepted (M6)
+* **Context:** `API_AND_CLI.md` suggests `@derive(cli.Command)`. The derive attribute surface for subcommands/flags in v0.0.28 was not verified, and the CLI contract that matters is the stable verb surface plus exact exit codes 0–6.
+* **Decision:** Parse argv manually in `apps/bloodgate` (`parse_args`), dispatch on the verb, and map every failure class to its documented exit code in the command helpers. Output formatting (human and `--json`) lives in `format.blood`.
+* **Consequences:** Full control over exit codes and JSON error shapes; ~150 lines of parser code instead of derive machinery. Migrating to `cli.Command` later is a local change to `main.blood`/`commands.blood`.

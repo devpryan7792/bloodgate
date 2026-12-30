@@ -1,0 +1,35 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang 16+
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+      - name: Install Blood 0.0.28 (SHA-256 verified)
+        run: |
+          set -eu
+          ver=0.0.28
+          archive="blood-$ver-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          tmp=$(mktemp -d)
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
+          mkdir -m 0755 "$tmp/install"
+          tar -xzf "$tmp/$archive" -C "$tmp/install"
+          test -x "$tmp/install/blood"
+          test -s "$tmp/install/std-store/sysroot.k2"
+          rm -rf "$HOME/.local/blood"
+          mv "$tmp/install" "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - run: blood --version
+      - run: blood check
+      - run: blood test
+      - run: blood lint
+      - run: blood build apps/bloodgate -o build/bloodgate
+      - name: CLI smoke checks (exit codes 0-6)
+        run: ./scripts/smoke.sh ./build/bloodgate

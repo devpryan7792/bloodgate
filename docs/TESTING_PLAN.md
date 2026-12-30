@@ -21,48 +21,48 @@ Every milestone ships with automated tests wired into `blood test`. Nothing merg
 ## 2. Mandatory Test Case Checklist
 
 ### `bloodgate.core`
-- [ ] `validate_id`: empty, 65 chars, starts with digit, uppercase char, valid `a-z0-9_-`
-- [ ] `build_dag`: empty workflow, `schema_version != 1`, duplicate ID, self-dependency, dangling dep
-- [ ] `build_dag`: repeated dep edge is deduplicated (does not break `indegree`)
-- [ ] `build_dag`: 2-node cycle, 3-node cycle, disconnected component with cycle
-- [ ] `build_dag`: deterministic lexicographic tie-break (`z` and `a` ready -> `a` always first)
-- [ ] `apply_event`: full happy diamond run `Created -> Running -> Succeeded`
-- [ ] `apply_event`: rejects `TaskStarted` on `Succeeded` (`INV-4`)
-- [ ] `apply_event`: rejects `TaskSucceeded` with wrong attempt number
-- [ ] `apply_event`: rejects `TaskSkipped` if no dependency is `Failed`/`Skipped`
+- [x] `validate_id`: empty, 65 chars, starts with digit, uppercase char, valid `a-z0-9_-`
+- [x] `build_dag`: empty workflow, `schema_version != 1`, duplicate ID, self-dependency, dangling dep
+- [x] `build_dag`: repeated dep edge is deduplicated (does not break `indegree`)
+- [x] `build_dag`: 2-node cycle, 3-node cycle, disconnected component with cycle
+- [x] `build_dag`: deterministic lexicographic tie-break (`z` and `a` ready -> `a` always first)
+- [x] `apply_event`: full happy diamond run `Created -> Running -> Succeeded`
+- [x] `apply_event`: rejects `TaskStarted` on `Succeeded` (`INV-4`)
+- [x] `apply_event`: rejects `TaskSucceeded` with wrong attempt number
+- [x] `apply_event`: rejects `TaskSkipped` if no dependency is `Failed`/`Skipped`
 
 ### `bloodgate.policy`
-- [ ] `strict_default` allows valid `etl_minimal.json`
-- [ ] Rejects workflow `declared_caps` exceeding `policy.ceiling`
-- [ ] Rejects task `caps` missing from `workflow.declared_caps`
-- [ ] Rejects `denied_task_kinds` (e.g., `"shell"`)
-- [ ] Enforces `max_tasks` and `max_attempts_per_task`
-- [ ] `diff_caps` returns deduplicated sorted difference
+- [x] `strict_default` allows valid `etl_minimal.json`
+- [x] Rejects workflow `declared_caps` exceeding `policy.ceiling`
+- [x] Rejects task `caps` missing from `workflow.declared_caps`
+- [x] Rejects `denied_task_kinds` (e.g., `"shell"`)
+- [x] Enforces `max_tasks` and `max_attempts_per_task`
+- [x] `diff_caps` returns deduplicated sorted difference
 
 ### `bloodgate.journal`
-- [ ] `crc32c("123456789") == 0xE3069283` (Castagnoli standard vector)
-- [ ] `crc32c_hex` always produces 8 uppercase hex characters (leading zeros preserved)
-- [ ] Encode/decode round-trip for every `WalEvent` variant
-- [ ] Empty WAL recovers cleanly (`events = []`, `next_seq = 1`)
-- [ ] Truncated final line (no newline, partial JSON, wrong CRC) drops only tail frame + emits warning
-- [ ] Corrupted interior line returns `CorruptInteriorFrame` (never skips)
-- [ ] Sequence gap (`1 -> 3`) and duplicate seq (`1 -> 1`) return `SequenceMismatch`
-- [ ] Invalid magic prefix (`BG2|...`) returns frame decode error
+- [x] `crc32c("123456789") == 0xE3069283` (Castagnoli standard vector)
+- [x] `crc32c_hex` always produces 8 uppercase hex characters (leading zeros preserved)
+- [x] Encode/decode round-trip for every `WalEvent` variant
+- [x] Empty WAL recovers cleanly (`events = []`, `next_seq = 1`)
+- [x] Truncated final line (no newline, partial JSON, wrong CRC) drops only tail frame + emits warning
+- [x] Corrupted interior line returns `CorruptInteriorFrame` (never skips)
+- [x] Sequence gap (`1 -> 3`) and duplicate seq (`1 -> 1`) return `SequenceMismatch`
+- [x] Invalid magic prefix (`BG2|...`) returns frame decode error
 
 ### `bloodgate.runtime`
-- [ ] Retry backoff caps at `max_delay_ms` and never overflows when `attempt = 100`
-- [ ] `TaskStarted` is always flushed before `TaskHandler.exec` runs (`INV-3` spy test)
-- [ ] `fail_once` executes attempt 1 -> schedules retry -> advances `Clock.Test` -> succeeds attempt 2
-- [ ] `always_fail` exhausts attempts -> marks all transitive dependents `Skipped` -> run ends `Failed`
-- [ ] Crash right after `TaskStarted` resumes cleanly with `TaskInterrupted` + retry/fail
-- [ ] Offline `replay_wal` produces identical `RunSnapshot` to live execution
-- [ ] Replaying WAL against modified workflow fails with `WorkflowDigestMismatch`
+- [x] Retry backoff caps at `max_delay_ms` and never overflows when `attempt = 100`
+- [x] `TaskStarted` is always flushed before `TaskHandler.exec` runs (`INV-3` spy test)
+- [x] `fail_once` executes attempt 1 -> schedules retry -> advances `Clock.Test` -> succeeds attempt 2
+- [x] `always_fail` exhausts attempts -> marks all transitive dependents `Skipped` -> run ends `Failed`
+- [x] Crash right after `TaskStarted` resumes cleanly with `TaskInterrupted` + retry/fail
+- [x] Offline `replay_wal` produces identical `RunSnapshot` to live execution
+- [x] Replaying WAL against modified workflow fails with `WorkflowDigestMismatch`
 
 ### `bloodgate.verify`
-- [ ] `Model<S, A>` returns `.Proved` for `P1`–`P6`
-- [ ] `ReachTracker` asserts all 5 expectations (`.Sometimes` + `.Always`)
-- [ ] All 7 `verify.property` tests pass >= 200 trials
-- [ ] All 3 `verify.breaks` mutants are caught
+- [x] `Model<S, A>` returns `.Proved` for `P1`–`P6`
+- [x] `ReachTracker` asserts all 5 expectations (`.Sometimes` + `.Always`)
+- [x] All 7 `verify.property` tests pass >= 200 trials
+- [x] All 3 `verify.breaks` mutants are caught
 
 ---
 
