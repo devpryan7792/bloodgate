@@ -1,0 +1,56 @@
+namespace bloodgate.core
+
+/// Canonical capability identifiers, aligned with Blood package `caps`.
+/// Serialized by `@derive(std.Json)` as bare strings (verified in M1).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Cap {
+    Fs
+    Net
+    Process
+    Env
+    Stdio
+    Tty
+    Clock
+    Random
+    Db
+    Scheduler
+}
+
+/// Stable string name of a capability (for human CLI output).
+pub fn cap_name(cap: Cap) -> str {
+    match cap {
+        .Fs => "Fs"
+        .Net => "Net"
+        .Process => "Process"
+        .Env => "Env"
+        .Stdio => "Stdio"
+        .Tty => "Tty"
+        .Clock => "Clock"
+        .Random => "Random"
+        .Db => "Db"
+        .Scheduler => "Scheduler"
+    }
+}
+
+/// Validate a workflow/task/run identifier: `[a-z][a-z0-9_-]{0,63}`.
+pub fn validate_id(id: str) -> () fails { CoreError } {
+    if id.is_empty() || id.len() > 64 {
+        fail .InvalidId { id: id.clone(), reason: "length must be 1..=64" }
+    }
+    let first = id.byte(0)
+    if first < 97 || first > 122 {
+        fail .InvalidId { id: id.clone(), reason: "must start with lowercase ASCII letter" }
+    }
+    for i in 1..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if !ok {
+            fail .InvalidId { id: id.clone(), reason: "allowed chars: a-z, 0-9, _, -" }
+        }
+    }
+}
+
+/// Canonical idempotency key for one task attempt: `"<run_id>:<task_id>:<attempt>"`.
+pub fn make_idempotency_key(run_id: str, task_id: str, attempt: u64) -> str {
+    "$run_id:$task_id:$attempt"
+}

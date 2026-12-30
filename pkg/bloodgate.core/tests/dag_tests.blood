@@ -1,0 +1,102 @@
+namespace bloodgate.core
+
+priv fn retry(attempts: u64) -> RetrySpec {
+    RetrySpec { max_attempts: attempts, base_delay_ms: 0, max_delay_ms: 0 }
+}
+
+priv fn task(id: str, deps: Vec<str>) -> TaskSpec {
+    TaskSpec { id: id.clone(), kind: "noop", deps: deps.clone(), caps: Vec.new<Cap>(), retry: retry(1), timeout_ms: 0, payload: "" }
+}
+
+priv fn spec(tasks: Vec<TaskSpec>) -> WorkflowSpec {
+    WorkflowSpec { schema_version: 1, name: "test_wf", declared_caps: Vec.new<Cap>(), tasks: tasks.clone() }
+}
+
+priv fn expect_cycle(tasks: Vec<TaskSpec>) -> bool fails { CoreError } {
+    let s = spec(tasks)
+    let r = try { build_dag(s)?; false } catch { CoreError.CycleDetected { .. } => true, e => fail e }
+    r
+}
+
+test "validate_id accepts valid forms" {
+    assert validate_id("a")? == ()
+    assert validate_id("extract")? == ()
+    assert validate_id("task_1-x")? == ()
+}
+
+test "validate_id rejects empty too long and bad starts" {
+    let r1 = try { validate_id("")?; false } catch { CoreError.InvalidId { .. } => true, e => fail e }
+    assert r1
+    let r2 = try { validate_id("1abc")?; false } catch { CoreError.InvalidId { .. } => true, e => fail e }
+    assert r2
+    let r3 = try { validate_id("Abc")?; false } catch { CoreError.InvalidId { .. } => true, e => fail e }
+    assert r3
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let r4 = try { validate_id(long)?; false } catch { CoreError.InvalidId { .. } => true, e => fail e }
+    assert r4
+    let r5 = try { validate_id("has space")?; false } catch { CoreError.InvalidId { .. } => true, e => fail e }
+    assert r5
+}
+
+test "empty workflow rejected" {
+    let s = spec(Vec.new<TaskSpec>())
+    let r = try { build_dag(s)?; false } catch { CoreError.EmptyWorkflow => true, e => fail e }
+    assert r
+}
+
+test "schema version mismatch rejected" {
+    let mut_s = spec([task("a", Vec.new<str>())].to_vec())
+    mut_s.schema_version = 2
+    let r = try { build_dag(mut_s)?; false } catch { CoreError.SchemaVersionMismatch { .. } => true, e => fail e }
+    assert r
+}
+
+test "duplicate dangling and self deps rejected" {
+    let dup = spec([task("a", Vec.new<str>()), task("a", Vec.new<str>())].to_vec())
+    let r1 = try { build_dag(dup)?; false } catch { CoreError.DuplicateTaskId { .. } => true, e => fail e }
+    assert r1
+    let dangling = spec([task("a", ["ghost"].to_vec())].to_vec())
+    let r2 = try { build_dag(dangling)?; false } catch { CoreError.DanglingDep { .. } => true, e => fail e }
+    assert r2
+    let selfdep = spec([task("a", ["a"].to_vec())].to_vec())
+    let r3 = try { build_dag(selfdep)?; false } catch { CoreError.SelfDependency { .. } => true, e => fail e }
+    assert r3
+}
+
+test "invalid retry policy rejected" {
+    let bad = TaskSpec { id: "a", kind: "noop", deps: Vec.new<str>(), caps: Vec.new<Cap>(), retry: RetrySpec { max_attempts: 0, base_delay_ms: 0, max_delay_ms: 0 }, timeout_ms: 0, payload: "" }
+    let s = spec([bad].to_vec())
+    let r = try { build_dag(s)?; false } catch { CoreError.InvalidRetryPolicy { .. } => true, e => fail e }
+    assert r
+}
+
+test "two and three node cycles detected" {
+    assert expect_cycle([task("alpha", ["beta"].to_vec()), task("beta", ["alpha"].to_vec())].to_vec())?
+    assert expect_cycle([task("a", ["c"].to_vec()), task("b", ["a"].to_vec()), task("c", ["b"].to_vec())].to_vec())?
+}
+
+test "diamond topo order is deterministic lexicographic" {
+    let s = spec([
+        task("extract", Vec.new<str>()),
+        task("b_node", ["extract"].to_vec()),
+        task("a_node", ["extract"].to_vec()),
+        task("emit", ["a_node", "b_node"].to_vec())
+    ].to_vec())
+    let dag = build_dag(s)?
+    assert dag.topo_order.len() == 4
+    assert dag.tasks[dag.topo_order[0]].id == "extract"
+    assert dag.tasks[dag.topo_order[1]].id == "a_node"
+    assert dag.tasks[dag.topo_order[2]].id == "b_node"
+    assert dag.tasks[dag.topo_order[3]].id == "emit"
+}
+
+test "repeated dep edge deduplicated" {
+    let s = spec([task("a", Vec.new<str>()), task("b", ["a", "a"].to_vec())].to_vec())
+    let dag = build_dag(s)?
+    assert dag.indegree[1] == 1
+    assert dag.topo_order.len() == 2
+}
+
+test "idempotency key format" {
+    assert make_idempotency_key("run-1", "extract", 2) == "run-1:extract:2"
+}

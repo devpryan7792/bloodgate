@@ -1,0 +1,156 @@
+namespace bloodgate.core
+
+/// Current on-disk / JSON schema version for workflow specs and WAL frames.
+pub const SCHEMA_VERSION: u64 = 1
+
+/// Retry policy for one task (`max_attempts >= 1`; `1` means no retries).
+@derive(Copy, Eq, Show, std.Json)
+pub struct RetrySpec {
+    pub max_attempts: u64
+    pub base_delay_ms: u64
+    pub max_delay_ms: u64
+}
+
+/// One task node in a workflow DAG.
+@derive(Eq, Show, std.Json)
+pub struct TaskSpec {
+    pub id: str
+    pub kind: str
+    pub deps: Vec<str>
+    pub caps: Vec<Cap>
+    pub retry: RetrySpec
+    pub timeout_ms: u64
+    pub payload: str
+}
+
+/// A complete workflow specification as decoded from untrusted JSON.
+@derive(Eq, Show, std.Json)
+pub struct WorkflowSpec {
+    pub schema_version: u64
+    pub name: str
+    pub declared_caps: Vec<Cap>
+    pub tasks: Vec<TaskSpec>
+}
+
+/// One append-only WAL record. Serialized by `@derive(std.Json)` as
+/// `{"Variant": { ...fields } }` (verified in M1, matches docs examples).
+@derive(Eq, Show, std.Json)
+pub enum WalEvent {
+    RunCreated {
+        seq: u64
+        run_id: str
+        workflow_name: str
+        workflow_digest: str
+        policy_name: str
+        created_at_ms: u64
+    }
+    TaskStarted {
+        seq: u64
+        task_id: str
+        attempt: u64
+        idempotency_key: str
+        started_at_ms: u64
+    }
+    TaskSucceeded {
+        seq: u64
+        task_id: str
+        attempt: u64
+        output_digest: str
+        finished_at_ms: u64
+    }
+    TaskRetryScheduled {
+        seq: u64
+        task_id: str
+        attempt: u64
+        next_attempt: u64
+        ready_at_ms: u64
+        reason: str
+    }
+    TaskInterrupted {
+        seq: u64
+        task_id: str
+        attempt: u64
+        detected_at_ms: u64
+    }
+    TaskFailed {
+        seq: u64
+        task_id: str
+        attempt: u64
+        reason: str
+        finished_at_ms: u64
+    }
+    TaskSkipped {
+        seq: u64
+        task_id: str
+        cause_task_id: str
+    }
+    RunCompleted {
+        seq: u64
+        finished_at_ms: u64
+    }
+    RunFailed {
+        seq: u64
+        failed_task_id: str
+        finished_at_ms: u64
+    }
+}
+
+/// Sequence number carried by any WAL event.
+pub fn event_seq(ev: WalEvent) -> u64 {
+    match ev {
+        .RunCreated { seq, .. } => seq
+        .TaskStarted { seq, .. } => seq
+        .TaskSucceeded { seq, .. } => seq
+        .TaskRetryScheduled { seq, .. } => seq
+        .TaskInterrupted { seq, .. } => seq
+        .TaskFailed { seq, .. } => seq
+        .TaskSkipped { seq, .. } => seq
+        .RunCompleted { seq, .. } => seq
+        .RunFailed { seq, .. } => seq
+    }
+}
+
+/// Owning task id of an event, or `""` for run-level events.
+pub fn event_task_id(ev: WalEvent) -> str {
+    match ev {
+        .RunCreated { .. } => ""
+        .TaskStarted { task_id, .. } => task_id.clone()
+        .TaskSucceeded { task_id, .. } => task_id.clone()
+        .TaskRetryScheduled { task_id, .. } => task_id.clone()
+        .TaskInterrupted { task_id, .. } => task_id.clone()
+        .TaskFailed { task_id, .. } => task_id.clone()
+        .TaskSkipped { task_id, .. } => task_id.clone()
+        .RunCompleted { .. } => ""
+        .RunFailed { failed_task_id, .. } => failed_task_id.clone()
+    }
+}
+
+/// Stable variant name of an event (for `inspect` output and diagnostics).
+pub fn event_kind_name(ev: WalEvent) -> str {
+    match ev {
+        .RunCreated { .. } => "RunCreated"
+        .TaskStarted { .. } => "TaskStarted"
+        .TaskSucceeded { .. } => "TaskSucceeded"
+        .TaskRetryScheduled { .. } => "TaskRetryScheduled"
+        .TaskInterrupted { .. } => "TaskInterrupted"
+        .TaskFailed { .. } => "TaskFailed"
+        .TaskSkipped { .. } => "TaskSkipped"
+        .RunCompleted { .. } => "RunCompleted"
+        .RunFailed { .. } => "RunFailed"
+    }
+}
+
+/// Primary timestamp (ms) carried by an event, or `0` when it carries none.
+pub fn event_time_ms(ev: WalEvent) -> u64 {
+    match ev {
+        .RunCreated { created_at_ms, .. } => created_at_ms
+        .TaskStarted { started_at_ms, .. } => started_at_ms
+        .TaskSucceeded { finished_at_ms, .. } => finished_at_ms
+        .TaskRetryScheduled { ready_at_ms, .. } => ready_at_ms
+        .TaskInterrupted { detected_at_ms, .. } => detected_at_ms
+        .TaskFailed { finished_at_ms, .. } => finished_at_ms
+        .TaskSkipped { .. } => 0
+        .RunCompleted { finished_at_ms, .. } => finished_at_ms
+        .RunFailed { finished_at_ms, .. } => finished_at_ms
+    }
+}

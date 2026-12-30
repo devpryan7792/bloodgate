@@ -1,0 +1,132 @@
+namespace bloodgate.core
+
+priv fn tspec(id: str, deps: Vec<str>, attempts: u64) -> TaskSpec {
+    TaskSpec {
+        id: id.clone()
+        kind: "noop"
+        deps: deps.clone()
+        caps: Vec.new<Cap>()
+        retry: RetrySpec { max_attempts: attempts, base_delay_ms: 10, max_delay_ms: 100 }
+        timeout_ms: 0
+        payload: ""
+    }
+}
+
+priv fn wspec() -> WorkflowSpec {
+    WorkflowSpec {
+        schema_version: 1
+        name: "diamond"
+        declared_caps: Vec.new<Cap>()
+        tasks: [
+            tspec("a", Vec.new<str>(), 2),
+            tspec("b", ["a"].to_vec(), 1),
+            tspec("c", ["a"].to_vec(), 1),
+            tspec("d", ["b", "c"].to_vec(), 1)
+        ].to_vec()
+    }
+}
+
+priv fn created(seq: u64) -> WalEvent {
+    .RunCreated { seq, run_id: "run-1", workflow_name: "diamond", workflow_digest: "ABCD", policy_name: "p", created_at_ms: 1000 }
+}
+
+test "happy diamond fold completes" {
+    let spec = wspec()
+    let events: Vec<WalEvent> = [
+        created(1),
+        .TaskStarted { seq: 2, task_id: "a", attempt: 1, idempotency_key: "run-1:a:1", started_at_ms: 1001 },
+        .TaskSucceeded { seq: 3, task_id: "a", attempt: 1, output_digest: "AA", finished_at_ms: 1002 },
+        .TaskStarted { seq: 4, task_id: "b", attempt: 1, idempotency_key: "run-1:b:1", started_at_ms: 1003 },
+        .TaskSucceeded { seq: 5, task_id: "b", attempt: 1, output_digest: "BB", finished_at_ms: 1004 },
+        .TaskStarted { seq: 6, task_id: "c", attempt: 1, idempotency_key: "run-1:c:1", started_at_ms: 1005 },
+        .TaskSucceeded { seq: 7, task_id: "c", attempt: 1, output_digest: "CC", finished_at_ms: 1006 },
+        .TaskStarted { seq: 8, task_id: "d", attempt: 1, idempotency_key: "run-1:d:1", started_at_ms: 1007 },
+        .TaskSucceeded { seq: 9, task_id: "d", attempt: 1, output_digest: "DD", finished_at_ms: 1008 },
+        .RunCompleted { seq: 10, finished_at_ms: 1009 }
+    ].to_vec()
+    let snap = fold_events(spec, events)?
+    assert snap.last_seq == 10
+    assert snap.run_state == .Succeeded { finished_at_ms: 1009 }
+    assert snap.tasks.len() == 4
+    assert snap.tasks[0].commits == 1
+    assert snap.tasks[3].commits == 1
+}
+
+test "double commit rejected (INV-4)" {
+    let spec = wspec()
+    let snap0 = fresh_snapshot()
+    let snap = snap0
+    apply_event(mut snap, spec.clone(), created(1))?
+    apply_event(mut snap, spec.clone(), .TaskStarted { seq: 2, task_id: "a", attempt: 1, idempotency_key: "k", started_at_ms: 1 })?
+    apply_event(mut snap, spec.clone(), .TaskSucceeded { seq: 3, task_id: "a", attempt: 1, output_digest: "X", finished_at_ms: 2 })?
+    let r = try { apply_event(mut snap, spec.clone(), .TaskStarted { seq: 4, task_id: "a", attempt: 1, idempotency_key: "k", started_at_ms: 3 })?; false } catch { CoreError.InvalidTransition { .. } => true, e => fail e }
+    assert r
+}
+
+test "wrong attempt succeed rejected" {
+    let spec = wspec()
+    let snap = fresh_snapshot()
+    apply_event(mut snap, spec.clone(), created(1))?
+    apply_event(mut snap, spec.clone(), .TaskStarted { seq: 2, task_id: "a", attempt: 1, idempotency_key: "k", started_at_ms: 1 })?
+    let r = try { apply_event(mut snap, spec.clone(), .TaskSucceeded { seq: 3, task_id: "a", attempt: 2, output_digest: "X", finished_at_ms: 2 })?; false } catch { CoreError.InvalidTransition { .. } => true, e => fail e }
+    assert r
+}
+
+test "start before deps succeed rejected" {
+    let spec = wspec()
+    let snap = fresh_snapshot()
+    apply_event(mut snap, spec.clone(), created(1))?
+    let r = try { apply_event(mut snap, spec.clone(), .TaskStarted { seq: 2, task_id: "b", attempt: 1, idempotency_key: "k", started_at_ms: 1 })?; false } catch { CoreError.InvalidTransition { .. } => true, e => fail e }
+    assert r
+}
+
+test "skip without failed dep rejected" {
+    let spec = wspec()
+    let snap = fresh_snapshot()
+    apply_event(mut snap, spec.clone(), created(1))?
+    let r = try { apply_event(mut snap, spec.clone(), .TaskSkipped { seq: 2, task_id: "b", cause_task_id: "a" })?; false } catch { CoreError.InvalidTransition { .. } => true, e => fail e }
+    assert r
+}
+
+test "retry then succeed and skip cascade fold" {
+    let spec = wspec()
+    let snap = fresh_snapshot()
+    apply_event(mut snap, spec.clone(), created(1))?
+    apply_event(mut snap, spec.clone(), .TaskStarted { seq: 2, task_id: "a", attempt: 1, idempotency_key: "k1", started_at_ms: 10 })?
+    apply_event(mut snap, spec.clone(), .TaskRetryScheduled { seq: 3, task_id: "a", attempt: 1, next_attempt: 2, ready_at_ms: 20, reason: "boom" })?
+    apply_event(mut snap, spec.clone(), .TaskStarted { seq: 4, task_id: "a", attempt: 2, idempotency_key: "k2", started_at_ms: 20 })?
+    apply_event(mut snap, spec.clone(), .TaskSucceeded { seq: 5, task_id: "a", attempt: 2, output_digest: "X", finished_at_ms: 25 })?
+    assert snap.tasks[0].state == .Succeeded { attempt: 2, finished_at_ms: 25 }
+    apply_event(mut snap, spec.clone(), .TaskStarted { seq: 6, task_id: "b", attempt: 1, idempotency_key: "k3", started_at_ms: 26 })?
+    apply_event(mut snap, spec.clone(), .TaskFailed { seq: 7, task_id: "b", attempt: 1, reason: "dead", finished_at_ms: 27 })?
+    apply_event(mut snap, spec.clone(), .TaskSkipped { seq: 8, task_id: "d", cause_task_id: "b" })?
+    assert snap.tasks[3].state == .Skipped
+}
+
+test "interrupted retries then fails at bound" {
+    let spec = wspec()
+    let snap = fresh_snapshot()
+    apply_event(mut snap, spec.clone(), created(1))?
+    apply_event(mut snap, spec.clone(), .TaskStarted { seq: 2, task_id: "a", attempt: 1, idempotency_key: "k1", started_at_ms: 10 })?
+    apply_event(mut snap, spec.clone(), .TaskInterrupted { seq: 3, task_id: "a", attempt: 1, detected_at_ms: 11 })?
+    assert snap.tasks[0].state == .Retrying { next_attempt: 2, ready_at_ms: 11 }
+    apply_event(mut snap, spec.clone(), .TaskStarted { seq: 4, task_id: "a", attempt: 2, idempotency_key: "k2", started_at_ms: 12 })?
+    apply_event(mut snap, spec.clone(), .TaskInterrupted { seq: 5, task_id: "a", attempt: 2, detected_at_ms: 13 })?
+    assert snap.tasks[0].state == .Failed { attempt: 2, finished_at_ms: 13 }
+}
+
+test "sequence gap rejected" {
+    let spec = wspec()
+    let snap = fresh_snapshot()
+    apply_event(mut snap, spec.clone(), created(1))?
+    let r = try { apply_event(mut snap, spec.clone(), .TaskStarted { seq: 9, task_id: "a", attempt: 1, idempotency_key: "k", started_at_ms: 1 })?; false } catch { CoreError.InvalidTransition { .. } => true, e => fail e }
+    assert r
+}
+
+test "unknown task rejected" {
+    let spec = wspec()
+    let snap = fresh_snapshot()
+    apply_event(mut snap, spec.clone(), created(1))?
+    let r = try { apply_event(mut snap, spec.clone(), .TaskStarted { seq: 2, task_id: "ghost", attempt: 1, idempotency_key: "k", started_at_ms: 1 })?; false } catch { CoreError.UnknownTask { .. } => true, e => fail e }
+    assert r
+}

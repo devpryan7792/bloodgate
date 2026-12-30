@@ -1,0 +1,118 @@
+namespace bloodgate.core
+
+/// Arena-indexed DAG over cloned task specs (no recursive enums, no pointers).
+/// `edges_out[i]` lists dependents of task `i`; `topo_order` is the
+/// deterministic lexicographic Kahn ordering computed at build time.
+///
+/// Deviation (ADR-008): task-id lookup is a linear arena scan, not
+/// `std.SecureMap`, because `SecureMap.new` needs `std.sys.Random` and core
+/// is `caps: []`. Linear scan is O(V) per lookup, O(V + E) overall for the
+/// bounded workflows policy permits (default `max_tasks = 128`).
+@derive(Eq, Show)
+pub struct Dag {
+    pub tasks: Vec<TaskSpec>
+    pub edges_out: Vec<Vec<u64>>
+    pub indegree: Vec<u64>
+    pub topo_order: Vec<u64>
+}
+
+/// Index of `id` in a task list, or `.None`.
+pub fn task_index(tasks: Vec<TaskSpec>, id: str) -> Option<u64> {
+    for i in 0..tasks.len() {
+        if tasks[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Index of `id` in a built DAG, or `.None`.
+pub fn dag_index(dag: Dag, id: str) -> Option<u64> {
+    task_index(dag.tasks, id)
+}
+
+/// Validate a workflow spec and build its DAG (INV-1).
+/// Deterministic: ready nodes are popped in lexicographic task-id order.
+pub fn build_dag(spec: WorkflowSpec) -> Dag fails { CoreError } {
+    if spec.schema_version != SCHEMA_VERSION {
+        fail .SchemaVersionMismatch { got: spec.schema_version, want: SCHEMA_VERSION }
+    }
+    if spec.tasks.is_empty() {
+        fail .EmptyWorkflow
+    }
+    for i in 0..spec.tasks.len() {
+        let t = spec.tasks[i].clone()
+        validate_id(t.id.clone())?
+        for j in 0..i {
+            if spec.tasks[j].id == t.id {
+                fail .DuplicateTaskId { task_id: t.id.clone() }
+            }
+        }
+        if t.retry.max_attempts < 1 {
+            fail .InvalidRetryPolicy { task_id: t.id.clone(), reason: "max_attempts must be >= 1" }
+        }
+        if t.retry.max_delay_ms < t.retry.base_delay_ms {
+            fail .InvalidRetryPolicy { task_id: t.id.clone(), reason: "max_delay_ms must be >= base_delay_ms" }
+        }
+    }
+    let n = spec.tasks.len()
+    let edges_out: Vec<Vec<u64>> = Vec.filled(n, Vec.new<u64>())
+    let indegree: Vec<u64> = Vec.filled(n, 0)
+    for u in 0..n {
+        let task = spec.tasks[u].clone()
+        for d in task.deps.clone() {
+            let dep_idx = task_index(spec.tasks, d.clone())
+            let .Some(d_idx) = dep_idx else {
+                fail .DanglingDep { task_id: task.id.clone(), missing_dep: d.clone() }
+            }
+            if d_idx == u {
+                fail .SelfDependency { task_id: task.id.clone() }
+            }
+            if !edges_out[d_idx].contains(u) {
+                edges_out[d_idx].push(u)
+                indegree[u] += 1
+            }
+        }
+    }
+    // Deterministic Kahn's algorithm with lexicographic ready tie-break.
+    let work_indegree = indegree.clone()
+    let ready: Vec<u64> = [i for i in 0..n if work_indegree[i] == 0]
+    let topo_order: Vec<u64> = Vec.new<u64>()
+    while !ready.is_empty() {
+        let best_pos: u64 = 0
+        for p in 0..ready.len() {
+            if p == 0 || spec.tasks[ready[p]].id < spec.tasks[ready[best_pos]].id {
+                best_pos = p
+            }
+        }
+        let picked = ready[best_pos]
+        let new_ready: Vec<u64> = Vec.new<u64>()
+        for x in ready.clone() {
+            if x != picked {
+                new_ready.push(x)
+            }
+        }
+        ready.clear()
+        for x in new_ready.clone() {
+            ready.push(x)
+        }
+        topo_order.push(picked)
+        for nb in edges_out[picked].clone() {
+            work_indegree[nb] -= 1
+            if work_indegree[nb] == 0 {
+                ready.push(nb)
+            }
+        }
+    }
+    if topo_order.len() != n {
+        let participants: Vec<str> = Vec.new<str>()
+        for i in 0..n {
+            if work_indegree[i] > 0 {
+                participants.push(spec.tasks[i].id.clone())
+            }
+        }
+        participants.sort()
+        fail .CycleDetected { participants }
+    }
+    Dag { tasks: spec.tasks.clone(), edges_out, indegree, topo_order }
+}

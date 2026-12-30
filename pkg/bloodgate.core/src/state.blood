@@ -1,0 +1,313 @@
+namespace bloodgate.core
+
+/// Lifecycle of one task within a run. Terminal states never mutate (INV-4).
+@derive(Copy, Eq, Show)
+pub enum TaskState {
+    Pending
+    Running { attempt: u64, started_at_ms: u64 }
+    Retrying { next_attempt: u64, ready_at_ms: u64 }
+    Succeeded { attempt: u64, finished_at_ms: u64 }
+    Failed { attempt: u64, finished_at_ms: u64 }
+    Skipped
+}
+
+/// Lifecycle of a whole run.
+@derive(Copy, Eq, Show)
+pub enum RunState {
+    Created
+    Running
+    Succeeded { finished_at_ms: u64 }
+    Failed { finished_at_ms: u64 }
+}
+
+/// Per-task folded state plus commit count (must never exceed 1, INV-4).
+@derive(Eq, Show)
+pub struct TaskSnapshot {
+    pub task_id: str
+    pub state: TaskState
+    pub commits: u64
+}
+
+/// Pure left-fold result over validated WAL events (INV-5).
+@derive(Eq, Show)
+pub struct RunSnapshot {
+    pub run_id: str
+    pub workflow_name: str
+    pub workflow_digest: str
+    pub policy_name: str
+    pub run_state: RunState
+    pub tasks: Vec<TaskSnapshot>
+    pub last_seq: u64
+}
+
+/// Whether a task state is terminal (Succeeded / Failed / Skipped).
+pub fn is_terminal(state: TaskState) -> bool {
+    match state {
+        .Succeeded { .. } => true
+        .Failed { .. } => true
+        .Skipped => true
+        .Pending => false
+        .Running { .. } => false
+        .Retrying { .. } => false
+    }
+}
+
+/// Stable display name of a task state (for CLI output).
+pub fn task_state_name(state: TaskState) -> str {
+    match state {
+        .Pending => "Pending"
+        .Running { .. } => "Running"
+        .Retrying { .. } => "Retrying"
+        .Succeeded { .. } => "Succeeded"
+        .Failed { .. } => "Failed"
+        .Skipped => "Skipped"
+    }
+}
+
+/// Stable display name of a run state (for CLI output).
+pub fn run_state_name(state: RunState) -> str {
+    match state {
+        .Created => "Created"
+        .Running => "Running"
+        .Succeeded { .. } => "Succeeded"
+        .Failed { .. } => "Failed"
+    }
+}
+
+/// Whether a run state is terminal.
+pub fn run_is_terminal(state: RunState) -> bool {
+    match state {
+        .Succeeded { .. } => true
+        .Failed { .. } => true
+        .Created => false
+        .Running => false
+    }
+}
+
+/// Empty snapshot before any event is folded (`last_seq == 0`).
+pub fn fresh_snapshot() -> RunSnapshot {
+    RunSnapshot {
+        run_id: ""
+        workflow_name: ""
+        workflow_digest: ""
+        policy_name: ""
+        run_state: .Created
+        tasks: Vec.new<TaskSnapshot>()
+        last_seq: 0
+    }
+}
+
+/// Next sequence number to assign to a new event.
+pub fn next_seq(snap: RunSnapshot) -> u64 {
+    snap.last_seq + 1
+}
+
+/// Snapshot index of a task id, or `.None`.
+pub fn snapshot_index(snap: RunSnapshot, task_id: str) -> Option<u64> {
+    for i in 0..snap.tasks.len() {
+        if snap.tasks[i].task_id == task_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn invalid(task_id: str, from: str, event: str) -> CoreError {
+    .InvalidTransition { task_id: task_id.clone(), from: from.clone(), event: event.clone() }
+}
+
+priv fn require_task(snap: RunSnapshot, task_id: str) -> u64 fails { CoreError } {
+    let found = snapshot_index(snap.clone(), task_id.clone())
+    let .Some(idx) = found else {
+        fail .UnknownTask { task_id: task_id.clone() }
+    }
+    idx
+}
+
+priv fn deps_succeeded(snap: RunSnapshot, spec: WorkflowSpec, task_idx: u64) -> bool {
+    for dep in spec.tasks[task_idx].deps.clone() {
+        let dep_idx = snapshot_index(snap, dep.clone())
+        let .Some(di) = dep_idx else { return false }
+        if snap.tasks[di].state is .Succeeded { .. } {
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skip_cause_valid(snap: RunSnapshot, spec: WorkflowSpec, task_idx: u64, cause: str) -> bool {
+    let ok: bool = false
+    for dep in spec.tasks[task_idx].deps.clone() {
+        if dep == cause {
+            let cause_idx = snapshot_index(snap, cause)
+            let .Some(ci) = cause_idx else { return false }
+            let st = snap.tasks[ci].state
+            if st is .Failed { .. } {
+                ok = true
+            }
+            if st is .Skipped {
+                ok = true
+            }
+        }
+    }
+    ok
+}
+
+/// Fold one event into the snapshot, enforcing the legal transition table.
+/// This single pure function is used by both live execution and offline
+/// replay (INV-5); sequence continuity is checked here as well.
+pub fn apply_event(mut snap: RunSnapshot, spec: WorkflowSpec, ev: WalEvent) -> () fails { CoreError } {
+    let seq = event_seq(ev.clone())
+    if seq != snap.last_seq + 1 {
+        fail .InvalidTransition { task_id: event_task_id(ev.clone()), from: "seq:$seq", event: event_kind_name(ev.clone()) }
+    }
+    if run_is_terminal(snap.run_state) {
+        fail invalid(event_task_id(ev.clone()), run_state_name(snap.run_state), event_kind_name(ev.clone()))
+    }
+    match ev.clone() {
+        .RunCreated { run_id, workflow_name, workflow_digest, policy_name, .. } => {
+            if snap.last_seq != 0 {
+                fail invalid("", run_state_name(snap.run_state), "RunCreated")
+            }
+            snap.run_id = run_id.clone()
+            snap.workflow_name = workflow_name.clone()
+            snap.workflow_digest = workflow_digest.clone()
+            snap.policy_name = policy_name.clone()
+            snap.run_state = .Running
+            snap.tasks = Vec.new<TaskSnapshot>()
+            for t in spec.tasks.clone() {
+                validate_id(t.id.clone())?
+                snap.tasks.push(TaskSnapshot { task_id: t.id.clone(), state: .Pending, commits: 0 })
+            }
+        }
+        .RunCompleted { finished_at_ms, .. } => {
+            if snap.run_state is .Created {
+                fail invalid("", "Created", "RunCompleted")
+            }
+            for ts in snap.tasks.clone() {
+                if ts.state is .Succeeded { .. } {
+                } else {
+                    fail invalid(ts.task_id.clone(), task_state_name(ts.state), "RunCompleted")
+                }
+            }
+            snap.run_state = .Succeeded { finished_at_ms }
+        }
+        .RunFailed { finished_at_ms, .. } => {
+            if snap.run_state is .Created {
+                fail invalid("", "Created", "RunFailed")
+            }
+            let any_failed: bool = false
+            for ts in snap.tasks.clone() {
+                if ts.state is .Failed { .. } {
+                    any_failed = true
+                }
+            }
+            if !any_failed {
+                fail invalid("", "Running", "RunFailed")
+            }
+            snap.run_state = .Failed { finished_at_ms }
+        }
+        .TaskStarted { task_id, attempt, started_at_ms, .. } => {
+            let idx = require_task(snap.clone(), task_id.clone())?
+            let cur = snap.tasks[idx].state
+            match cur {
+                .Pending => {
+                    if attempt != 1 || !deps_succeeded(snap.clone(), spec.clone(), idx) {
+                        fail invalid(task_id.clone(), task_state_name(cur), "TaskStarted")
+                    }
+                    snap.tasks[idx].state = .Running { attempt, started_at_ms }
+                }
+                .Retrying { next_attempt, ready_at_ms } => {
+                    if attempt != next_attempt || started_at_ms < ready_at_ms {
+                        fail invalid(task_id.clone(), task_state_name(cur), "TaskStarted")
+                    }
+                    snap.tasks[idx].state = .Running { attempt, started_at_ms }
+                }
+                _ => fail invalid(task_id.clone(), task_state_name(cur), "TaskStarted")
+            }
+        }
+        .TaskSucceeded { task_id, attempt, finished_at_ms, .. } => {
+            let idx = require_task(snap.clone(), task_id.clone())?
+            let cur = snap.tasks[idx].state
+            match cur {
+                .Running { attempt: running_attempt, .. } => {
+                    if attempt != running_attempt {
+                        fail invalid(task_id.clone(), task_state_name(cur), "TaskSucceeded")
+                    }
+                    snap.tasks[idx].state = .Succeeded { attempt, finished_at_ms }
+                    snap.tasks[idx].commits += 1
+                }
+                _ => fail invalid(task_id.clone(), task_state_name(cur), "TaskSucceeded")
+            }
+        }
+        .TaskRetryScheduled { task_id, attempt, next_attempt, ready_at_ms, .. } => {
+            let idx = require_task(snap.clone(), task_id.clone())?
+            let cur = snap.tasks[idx].state
+            match cur {
+                .Running { attempt: running_attempt, .. } => {
+                    let max_attempts = spec.tasks[idx].retry.max_attempts
+                    if attempt != running_attempt || attempt >= max_attempts || next_attempt != attempt + 1 {
+                        fail invalid(task_id.clone(), task_state_name(cur), "TaskRetryScheduled")
+                    }
+                    snap.tasks[idx].state = .Retrying { next_attempt, ready_at_ms }
+                }
+                _ => fail invalid(task_id.clone(), task_state_name(cur), "TaskRetryScheduled")
+            }
+        }
+        .TaskInterrupted { task_id, attempt, detected_at_ms, .. } => {
+            let idx = require_task(snap.clone(), task_id.clone())?
+            let cur = snap.tasks[idx].state
+            match cur {
+                .Running { attempt: running_attempt, .. } => {
+                    let max_attempts = spec.tasks[idx].retry.max_attempts
+                    if attempt != running_attempt {
+                        fail invalid(task_id.clone(), task_state_name(cur), "TaskInterrupted")
+                    }
+                    if attempt < max_attempts {
+                        snap.tasks[idx].state = .Retrying { next_attempt: attempt + 1, ready_at_ms: detected_at_ms }
+                    } else {
+                        snap.tasks[idx].state = .Failed { attempt, finished_at_ms: detected_at_ms }
+                    }
+                }
+                _ => fail invalid(task_id.clone(), task_state_name(cur), "TaskInterrupted")
+            }
+        }
+        .TaskFailed { task_id, attempt, finished_at_ms, .. } => {
+            let idx = require_task(snap.clone(), task_id.clone())?
+            let cur = snap.tasks[idx].state
+            match cur {
+                .Running { attempt: running_attempt, .. } => {
+                    if attempt != running_attempt {
+                        fail invalid(task_id.clone(), task_state_name(cur), "TaskFailed")
+                    }
+                    snap.tasks[idx].state = .Failed { attempt, finished_at_ms }
+                }
+                _ => fail invalid(task_id.clone(), task_state_name(cur), "TaskFailed")
+            }
+        }
+        .TaskSkipped { task_id, cause_task_id, .. } => {
+            let idx = require_task(snap.clone(), task_id.clone())?
+            let cur = snap.tasks[idx].state
+            match cur {
+                .Pending => {
+                    if !skip_cause_valid(snap.clone(), spec.clone(), idx, cause_task_id.clone()) {
+                        fail invalid(task_id.clone(), task_state_name(cur), "TaskSkipped")
+                    }
+                    snap.tasks[idx].state = .Skipped
+                }
+                _ => fail invalid(task_id.clone(), task_state_name(cur), "TaskSkipped")
+            }
+        }
+    }
+    snap.last_seq = seq
+}
+
+/// Fold a whole event sequence from a fresh snapshot (offline replay core).
+pub fn fold_events(spec: WorkflowSpec, events: Vec<WalEvent>) -> RunSnapshot fails { CoreError } {
+    let snap = fresh_snapshot()
+    for ev in events.clone() {
+        apply_event(mut snap, spec, ev)?
+    }
+    snap
+}

@@ -1,0 +1,17 @@
+namespace bloodgate.core
+
+/// Structured domain errors for workflow validation and state folding.
+/// Every variant carries enough context for the CLI to pinpoint the offender.
+@derive(Show)
+pub enum CoreError {
+    InvalidId { id: str, reason: str }
+    EmptyWorkflow
+    DuplicateTaskId { task_id: str }
+    DanglingDep { task_id: str, missing_dep: str }
+    SelfDependency { task_id: str }
+    CycleDetected { participants: Vec<str> }
+    InvalidRetryPolicy { task_id: str, reason: str }
+    InvalidTransition { task_id: str, from: str, event: str }
+    UnknownTask { task_id: str }
+    SchemaVersionMismatch { got: u64, want: u64 }
+}
