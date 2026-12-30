@@ -1,0 +1,395 @@
+namespace bloodgate.verify
+
+/// Abstract per-task state for the diamond workflow model (docs/VERIFICATION.md).
+@derive(Eq, Hash, Copy, Show)
+pub enum ATask {
+    Pending
+    Running { attempt: u64 }
+    Retrying { next_attempt: u64 }
+    Succeeded
+    Failed
+    Skipped
+}
+
+@derive(Eq, Hash, Copy, Show)
+pub enum ARun {
+    Running
+    Succeeded
+    Failed
+}
+
+/// Abstract run state: task states, commit counts, run state, and the
+/// `retried`/`crashed` reachability witnesses used by ReachTracker.
+@derive(Eq, Hash, Show)
+pub struct AState {
+    pub tasks: Vec<ATask>
+    pub commits: Vec<u64>
+    pub run: ARun
+    pub retried: bool
+    pub crashed: bool
+}
+
+@derive(Eq, Hash, Copy, Show)
+pub enum AAct {
+    Start { who: u64 }
+    Succeed { who: u64 }
+    Retry { who: u64 }
+    Fail { who: u64 }
+    Crash { who: u64 }
+    Skip { who: u64 }
+    Complete
+    FailRun
+}
+
+/// Which seeded bug (if any) the model step injects. `Sound` is the real fold.
+@derive(Eq, Copy, Show)
+pub enum Mutant {
+    Sound
+    DropTerminalGuard
+    SkipDepCheck
+    OffByOneRetry
+}
+
+/// Diamond model config: `a -> b`, `a -> c`, `b,c -> d`; `a` allows 2 attempts.
+@derive(Copy)
+pub struct DiamondModel {
+    pub mutant: Mutant
+}
+
+priv fn deps_of(who: u64) -> Vec<u64> {
+    match who {
+        0 => Vec.new<u64>()
+        1 => [0u64].to_vec()
+        2 => [0u64].to_vec()
+        _ => [1u64, 2].to_vec()
+    }
+}
+
+priv fn max_attempts_of(who: u64) -> u64 {
+    if who == 0 { 2 } else { 1 }
+}
+
+priv fn a_is_terminal(t: ATask) -> bool {
+    match t {
+        .Succeeded => true
+        .Failed => true
+        .Skipped => true
+        .Pending => false
+        .Running { .. } => false
+        .Retrying { .. } => false
+    }
+}
+
+priv fn deps_succeeded(s: AState, who: u64) -> bool {
+    for dep in deps_of(who) {
+        if s.tasks[dep] is .Succeeded {
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn any_dep_failed_or_skipped(s: AState, who: u64) -> bool {
+    for dep in deps_of(who) {
+        let st = s.tasks[dep]
+        if st is .Failed {
+            return true
+        }
+        if st is .Skipped {
+            return true
+        }
+    }
+    false
+}
+
+priv fn all_succeeded(s: AState) -> bool {
+    for t in s.tasks.clone() {
+        if t is .Succeeded {
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn any_failed(s: AState) -> bool {
+    for t in s.tasks.clone() {
+        if t is .Failed {
+            return true
+        }
+    }
+    false
+}
+
+priv fn all_terminal(s: AState) -> bool {
+    for t in s.tasks.clone() {
+        if !a_is_terminal(t) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn any_enabled(s: AState) -> bool {
+    for who in 0..4 {
+        let st = s.tasks[who]
+        match st {
+            .Pending => {
+                if deps_succeeded(s, who) || any_dep_failed_or_skipped(s, who) {
+                    return true
+                }
+            }
+            .Retrying { .. } => return true
+            .Running { .. } => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+/// One abstract transition. Mutants change exactly one guard each:
+/// `DropTerminalGuard` restarts Succeeded tasks, `SkipDepCheck` starts
+/// tasks before deps succeed, `OffByOneRetry` allows attempt `max + 1`.
+pub fn diamond_step(mutant: Mutant, s: AState, a: AAct) -> Option<AState> {
+    let next = s.clone()
+    match a {
+        .Start { who } => {
+            match next.tasks[who] {
+                .Pending => {
+                    if mutant is .SkipDepCheck {
+                        next.tasks[who] = .Running { attempt: 1 }
+                        return .Some(next)
+                    }
+                    if deps_succeeded(s, who) {
+                        next.tasks[who] = .Running { attempt: 1 }
+                        return .Some(next)
+                    }
+                    .None
+                }
+                .Retrying { next_attempt } => {
+                    next.tasks[who] = .Running { attempt: next_attempt }
+                    .Some(next)
+                }
+                .Succeeded => {
+                    if mutant is .DropTerminalGuard {
+                        next.tasks[who] = .Running { attempt: 1 }
+                        return .Some(next)
+                    }
+                    .None
+                }
+                _ => .None
+            }
+        }
+        .Succeed { who } => {
+            match next.tasks[who] {
+                .Running { .. } => {
+                    next.tasks[who] = .Succeeded
+                    next.commits[who] += 1
+                    .Some(next)
+                }
+                _ => .None
+            }
+        }
+        .Retry { who } => {
+            match next.tasks[who] {
+                .Running { attempt } => {
+                    let maxa = max_attempts_of(who)
+                    let allowed: bool = if mutant is .OffByOneRetry { attempt <= maxa } else { attempt < maxa }
+                    if allowed {
+                        next.tasks[who] = .Retrying { next_attempt: attempt + 1 }
+                        next.retried = true
+                        return .Some(next)
+                    }
+                    .None
+                }
+                _ => .None
+            }
+        }
+        .Fail { who } => {
+            match next.tasks[who] {
+                .Running { attempt } => {
+                    if attempt >= max_attempts_of(who) {
+                        next.tasks[who] = .Failed
+                        return .Some(next)
+                    }
+                    .None
+                }
+                _ => .None
+            }
+        }
+        .Crash { who } => {
+            match next.tasks[who] {
+                .Running { attempt } => {
+                    next.crashed = true
+                    if attempt < max_attempts_of(who) {
+                        next.tasks[who] = .Retrying { next_attempt: attempt + 1 }
+                    } else {
+                        next.tasks[who] = .Failed
+                    }
+                    .Some(next)
+                }
+                _ => .None
+            }
+        }
+        .Skip { who } => {
+            match next.tasks[who] {
+                .Pending => {
+                    if any_dep_failed_or_skipped(s, who) {
+                        next.tasks[who] = .Skipped
+                        return .Some(next)
+                    }
+                    .None
+                }
+                _ => .None
+            }
+        }
+        .Complete => {
+            if next.run is .Running && all_succeeded(s) {
+                next.run = .Succeeded
+                return .Some(next)
+            }
+            .None
+        }
+        .FailRun => {
+            if next.run is .Running && any_failed(s) && all_terminal(s) {
+                next.run = .Failed
+                return .Some(next)
+            }
+            .None
+        }
+    }
+}
+
+priv fn all_candidates() -> Vec<AAct> {
+    let out: Vec<AAct> = Vec.new<AAct>()
+    for who in 0..4 {
+        out.push(.Start { who })
+        out.push(.Succeed { who })
+        out.push(.Retry { who })
+        out.push(.Fail { who })
+        out.push(.Crash { who })
+        out.push(.Skip { who })
+    }
+    out.push(.Complete)
+    out.push(.FailRun)
+    out
+}
+
+impl verify.Model<AState, AAct> for DiamondModel {
+    fn init(m: Self, mut out: Vec<AState>) {
+        out.push(AState {
+            tasks: [ATask.Pending, ATask.Pending, ATask.Pending, ATask.Pending].to_vec()
+            commits: [0u64, 0, 0, 0].to_vec()
+            run: .Running
+            retried: false
+            crashed: false
+        })
+    }
+    fn actions(m: Self, s: AState, mut out: Vec<AAct>) {
+        for a in all_candidates() {
+            let stepped = diamond_step(m.mutant, s, a)
+            if stepped is .Some(_) {
+                out.push(a)
+            }
+        }
+    }
+    fn step(m: Self, s: AState, a: AAct) -> Option<AState> {
+        diamond_step(m.mutant, s, a)
+    }
+    fn check(m: Self, s: AState, mut broken: Vec<verify.FailureId>) {
+        for who in 0..4 {
+            if s.commits[who] > 1 {
+                broken.push(verify.FailureId.invariant("commit", verify.FailureKind.Custom("P1_no_double_commit")))
+            }
+            let st = s.tasks[who]
+            match st {
+                .Running { attempt } => {
+                    if !deps_succeeded(s, who) {
+                        broken.push(verify.FailureId.invariant("deps", verify.FailureKind.Custom("P2_dependency_order")))
+                    }
+                    if attempt > max_attempts_of(who) {
+                        broken.push(verify.FailureId.invariant("attempt", verify.FailureKind.Custom("P5_attempt_bound")))
+                    }
+                }
+                .Retrying { next_attempt } => {
+                    if next_attempt > max_attempts_of(who) {
+                        broken.push(verify.FailureId.invariant("attempt", verify.FailureKind.Custom("P5_attempt_bound")))
+                    }
+                }
+                .Succeeded => {
+                    if !deps_succeeded(s, who) {
+                        broken.push(verify.FailureId.invariant("deps", verify.FailureKind.Custom("P2_dependency_order")))
+                    }
+                    if s.commits[who] != 1 {
+                        broken.push(verify.FailureId.invariant("commit", verify.FailureKind.Custom("P3_terminal_stability")))
+                    }
+                }
+                _ => {}
+            }
+        }
+        if s.run is .Succeeded && !all_succeeded(s) {
+            broken.push(verify.FailureId.invariant("run", verify.FailureKind.Custom("P4_completion_honesty")))
+        }
+        if s.run is .Running && !all_terminal(s) && !any_enabled(s) {
+            broken.push(verify.FailureId.invariant("run", verify.FailureKind.Custom("P6_no_deadlock")))
+        }
+        let _ = m
+    }
+}
+
+impl verify.Named<AAct> for DiamondModel {
+    fn action_name(m: Self, a: AAct) -> str {
+        match a {
+            .Start { who } => "start $who"
+            .Succeed { who } => "succeed $who"
+            .Retry { who } => "retry $who"
+            .Fail { who } => "fail $who"
+            .Crash { who } => "crash $who"
+            .Skip { who } => "skip $who"
+            .Complete => "complete"
+            .FailRun => "fail_run"
+        }
+    }
+}
+
+test "diamond model proves P1-P6 exhaustively with reachability witnesses" {
+    let model = DiamondModel { mutant: .Sound }
+    let found = verify.spec<DiamondModel, AState, AAct>(model).try_explore(.{ name: "bloodgate-diamond" })
+    found.verdict.assert_proved()
+    let count = found.space.states_len()
+    assert count > 50
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "diamond_succeeded")
+    rt.expect(.Sometimes, "retry_then_succeed")
+    rt.expect(.Sometimes, "crash_recovered_to_retry")
+    rt.expect(.Sometimes, "failure_cascades_skip")
+    rt.expect(.Always, "no_double_commit")
+    for i in 0..count {
+        let got = found.space.get_cloned(i)
+        match got {
+            .Some(st) => {
+                rt.sometimes("diamond_succeeded", st.run is .Succeeded)
+                rt.sometimes("retry_then_succeed", st.retried && st.tasks[0] is .Succeeded)
+                let crash_rec: bool = st.crashed && (st.tasks[0] is .Retrying { .. } || st.tasks[0] is .Succeeded)
+                rt.sometimes("crash_recovered_to_retry", crash_rec)
+                let cascaded: bool = false
+                for t in st.tasks.clone() {
+                    if t is .Skipped {
+                        cascaded = true
+                    }
+                }
+                rt.sometimes("failure_cascades_skip", cascaded)
+                let no_double: bool = true
+                for c in st.commits.clone() {
+                    if c > 1 {
+                        no_double = false
+                    }
+                }
+                rt.always("no_double_commit", no_double)
+            }
+            .None => {}
+        }
+    }
+    rt.assert_all()
+}

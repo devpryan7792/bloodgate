@@ -1,0 +1,40 @@
+namespace bloodgate.verify
+
+priv fn mutant_proof(mutant: Mutant) -> verify.Proof<AAct> {
+    verify.spec<DiamondModel, AState, AAct>(DiamondModel { mutant: mutant }).try_explore(.{ name: "bloodgate-mutant" }).verdict
+}
+
+test "sound model proof is Proved (baseline for breaks)" {
+    let proof = mutant_proof(.Sound)
+    proof.assert_proved()
+}
+
+test "mutant drop_terminal_guard is caught" {
+    let proof = mutant_proof(.DropTerminalGuard)
+    proof.assert_violated()
+    verify.breaks("drop_terminal_guard", proof, .{}).assert_caught()
+    verify.breaks("drop_terminal_guard", mutant_proof(.DropTerminalGuard), op: .Some("commit")).assert_caught()
+}
+
+test "mutant skip_dep_check is caught" {
+    let proof = mutant_proof(.SkipDepCheck)
+    proof.assert_violated()
+    verify.breaks("skip_dep_check", proof, .{}).assert_caught()
+    verify.breaks("skip_dep_check", mutant_proof(.SkipDepCheck), op: .Some("deps")).assert_caught()
+}
+
+test "mutant off_by_one_retry is caught" {
+    let proof = mutant_proof(.OffByOneRetry)
+    proof.assert_violated()
+    verify.breaks("off_by_one_retry", proof, .{}).assert_caught()
+    verify.breaks("off_by_one_retry", mutant_proof(.OffByOneRetry), op: .Some("attempt")).assert_caught()
+}
+
+test "all three mutants killed together" {
+    let verdicts: Vec<verify.BreakVerdict> = [
+        verify.breaks("drop_terminal_guard", mutant_proof(.DropTerminalGuard), .{}),
+        verify.breaks("skip_dep_check", mutant_proof(.SkipDepCheck), .{}),
+        verify.breaks("off_by_one_retry", mutant_proof(.OffByOneRetry), .{})
+    ].to_vec()
+    verify.assert_all_break(verdicts)
+}

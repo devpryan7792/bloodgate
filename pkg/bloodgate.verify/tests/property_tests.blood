@@ -1,0 +1,293 @@
+namespace bloodgate.verify
+
+priv fn ptask(id: str, deps: Vec<str>) -> bloodgate.core.TaskSpec {
+    bloodgate.core.TaskSpec {
+        id: id.clone()
+        kind: "noop"
+        deps: deps.clone()
+        caps: Vec.new<bloodgate.core.Cap>()
+        retry: bloodgate.core.RetrySpec { max_attempts: 1, base_delay_ms: 0, max_delay_ms: 0 }
+        timeout_ms: 0
+        payload: ""
+    }
+}
+
+priv fn pspec(tasks: Vec<bloodgate.core.TaskSpec>) -> bloodgate.core.WorkflowSpec {
+    bloodgate.core.WorkflowSpec {
+        schema_version: 1
+        name: "prop_wf"
+        declared_caps: Vec.new<bloodgate.core.Cap>()
+        tasks: tasks.clone()
+    }
+}
+
+priv fn subset_of(a: Vec<bloodgate.core.Cap>, b: Vec<bloodgate.core.Cap>) -> bool {
+    for cap in a.clone() {
+        if !b.contains(cap) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pos_of(dag: bloodgate.core.Dag, idx: u64) -> u64 {
+    for p in 0..dag.topo_order.len() {
+        if dag.topo_order[p] == idx {
+            return p
+        }
+    }
+    dag.topo_order.len()
+}
+
+test "property dag soundness topo respects every edge" {
+    verify.property(name: "dag_soundness", seed: 101u64, trials: 200u64) { mut t =>
+        let n: u64 = 1 + t.pick(12u64)
+        let tasks: Vec<bloodgate.core.TaskSpec> = Vec.new<bloodgate.core.TaskSpec>()
+        for i in 0..n {
+            let deps: Vec<str> = Vec.new<str>()
+            for j in 0..n {
+                if j != i && t.pick(4u64) == 0u64 {
+                    deps.push("t$j")
+                }
+            }
+            tasks.push(ptask("t$i", deps.clone()))
+        }
+        let spec = pspec(tasks.clone())
+        let dag_result = try bloodgate.core.build_dag(spec)
+        match dag_result {
+            .Ok(dag) => {
+                let ok: bool = true
+                for u in 0..n {
+                    for dep in spec.tasks[u].deps.clone() {
+                        let found = bloodgate.core.task_index(spec.tasks, dep.clone())
+                        match found {
+                            .Some(d_idx) => {
+                                if pos_of(dag, d_idx) >= pos_of(dag, u) {
+                                    ok = false
+                                }
+                            }
+                            .None => { ok = false }
+                        }
+                    }
+                }
+                ok
+            }
+            .Err(_) => true
+        }
+    }
+}
+
+test "property cycle detection forced back edge" {
+    verify.property(name: "cycle_detection", seed: 202u64, trials: 200u64) { mut t =>
+        let n: u64 = 2 + t.pick(10u64)
+        let tasks: Vec<bloodgate.core.TaskSpec> = Vec.new<bloodgate.core.TaskSpec>()
+        for i in 0..n {
+            let deps: Vec<str> = Vec.new<str>()
+            if i == 0 {
+                deps.push("t${n - 1}")
+            } else {
+                deps.push("t${i - 1}")
+            }
+            tasks.push(ptask("t$i", deps.clone()))
+        }
+        let spec = pspec(tasks.clone())
+        let dag_try = try bloodgate.core.build_dag(spec)
+        match dag_try {
+            .Ok(_) => false
+            .Err(err) => {
+                match err {
+                    .CycleDetected { .. } => true
+                    _ => false
+                }
+            }
+        }
+    }
+}
+
+test "property policy monotonicity iff subset chain" {
+    verify.property(name: "policy_monotonicity", seed: 303u64, trials: 200u64) { mut t =>
+        let pool: Vec<bloodgate.core.Cap> = [bloodgate.core.Cap.Fs, bloodgate.core.Cap.Clock, bloodgate.core.Cap.Net, bloodgate.core.Cap.Random].to_vec()
+        let ceiling: Vec<bloodgate.core.Cap> = Vec.new<bloodgate.core.Cap>()
+        let declared: Vec<bloodgate.core.Cap> = Vec.new<bloodgate.core.Cap>()
+        let task_caps: Vec<bloodgate.core.Cap> = Vec.new<bloodgate.core.Cap>()
+        for cap in pool.clone() {
+            if t.pick(2u64) == 0u64 { ceiling.push(cap) }
+            if t.pick(2u64) == 0u64 { declared.push(cap) }
+            if t.pick(2u64) == 0u64 { task_caps.push(cap) }
+        }
+        let task = bloodgate.core.TaskSpec {
+            id: "a"
+            kind: "noop"
+            deps: Vec.new<str>()
+            caps: task_caps.clone()
+            retry: bloodgate.core.RetrySpec { max_attempts: 1, base_delay_ms: 0, max_delay_ms: 0 }
+            timeout_ms: 0
+            payload: ""
+        }
+        let spec = bloodgate.core.WorkflowSpec {
+            schema_version: 1
+            name: "prop_policy"
+            declared_caps: declared.clone()
+            tasks: [task].to_vec()
+        }
+        let policy = bloodgate.policy.PolicySpec {
+            name: "prop"
+            ceiling: ceiling.clone()
+            denied_task_kinds: Vec.new<str>()
+            max_tasks: 0
+            max_attempts_per_task: 0
+        }
+        let expected: bool = subset_of(task_caps.clone(), declared.clone()) && subset_of(declared.clone(), ceiling.clone()) && subset_of(task_caps.clone(), ceiling.clone())
+        let check_try = try bloodgate.policy.check_workflow(spec, policy)
+        let got: bool = match check_try {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        got == expected
+    }
+}
+
+test "property crc32c sensitivity to single bit flip" {
+    verify.property(name: "crc_sensitivity", seed: 404u64, trials: 200u64) { mut t =>
+        let n: u64 = 1 + t.pick(16u64)
+        let bytes: Vec<u8> = Vec.new<u8>()
+        for _i in 0..n {
+            bytes.push(t.pick(256u64).to_u8())
+        }
+        let pos: u64 = t.pick(n)
+        let bit_shift: u8 = t.pick(8u64).to_u8()
+        let flipped = bytes.clone()
+        let bit: u8 = 1u8 << bit_shift
+        flipped[pos] = flipped[pos] ^ bit
+        bloodgate.journal.crc32c(bytes.clone()) != bloodgate.journal.crc32c(flipped.clone())
+    }
+}
+
+priv fn random_event(variant: u64, a: u64, b: u64) -> bloodgate.core.WalEvent {
+    match variant {
+        0 => .RunCreated { seq: 1, run_id: "run-$a", workflow_name: "wf", workflow_digest: "D$b", policy_name: "p", created_at_ms: a * 10 + b }
+        1 => .TaskStarted { seq: 1, task_id: "t$a", attempt: b + 1, idempotency_key: "k$a", started_at_ms: a }
+        2 => .TaskSucceeded { seq: 1, task_id: "t$a", attempt: b + 1, output_digest: "X$b", finished_at_ms: a }
+        3 => .TaskRetryScheduled { seq: 1, task_id: "t$a", attempt: b + 1, next_attempt: b + 2, ready_at_ms: a + 50, reason: "r$b" }
+        4 => .TaskInterrupted { seq: 1, task_id: "t$a", attempt: b + 1, detected_at_ms: a }
+        5 => .TaskFailed { seq: 1, task_id: "t$a", attempt: b + 1, reason: "dead$b", finished_at_ms: a }
+        6 => .TaskSkipped { seq: 1, task_id: "t$a", cause_task_id: "t$b" }
+        7 => .RunCompleted { seq: 1, finished_at_ms: a }
+        _ => .RunFailed { seq: 1, failed_task_id: "t$a", finished_at_ms: a }
+    }
+}
+
+test "property codec round trip random events" {
+    verify.property(name: "codec_roundtrip", seed: 505u64, trials: 200u64) { mut t =>
+        let variant: u64 = t.pick(9u64)
+        let a: u64 = t.pick(1000u64)
+        let b: u64 = t.pick(10u64)
+        let ev = random_event(variant, a, b)
+        let frame = bloodgate.journal.encode_frame(ev.clone())
+        let decoded = bloodgate.journal.try_decode_line(frame.trim(), 1)
+        match decoded {
+            .Ok(back) => back == ev
+            .Err(_) => false
+        }
+    }
+}
+
+test "property torn tail safety keeps exact prefix" {
+    verify.property(name: "torn_tail_safety", seed: 606u64, trials: 200u64) { mut t =>
+        let n: u64 = 1 + t.pick(5u64)
+        let events: Vec<bloodgate.core.WalEvent> = Vec.new<bloodgate.core.WalEvent>()
+        let text: str = ""
+        for i in 0..n {
+            let ev = bloodgate.core.WalEvent.TaskStarted { seq: i + 1, task_id: "a", attempt: 1, idempotency_key: "run:a:${i + 1}", started_at_ms: 100 + i }
+            events.push(ev.clone())
+            text.push(bloodgate.journal.encode_frame(ev.clone()))
+        }
+        let cut: u64 = t.pick(text.len())
+        let sliced = text[0..text.len() - cut]
+        let parsed_result = try bloodgate.journal.parse_wal(sliced.clone())
+        match parsed_result {
+            .Ok(parsed) => {
+                let ok: bool = true
+                if parsed.events.len() > events.len() {
+                    ok = false
+                }
+                for i in 0..parsed.events.len() {
+                    if parsed.events[i] != events[i] {
+                        ok = false
+                    }
+                }
+                ok
+            }
+            .Err(err) => {
+                match err {
+                    .SequenceMismatch { .. } => false
+                    _ => true
+                }
+            }
+        }
+    }
+}
+
+priv fn prop_kind(idx: u64) -> str {
+    match idx {
+        0 => "noop"
+        1 => "transform"
+        2 => "emit"
+        3 => "fail_once"
+        _ => "always_fail"
+    }
+}
+
+priv fn fresh_parsed() -> bloodgate.journal.ParsedWal {
+    bloodgate.journal.ParsedWal { events: Vec.new<bloodgate.core.WalEvent>(), valid_text: "", torn_tail: false, valid_frames: 0 }
+}
+
+test "property replay determinism live equals offline" {
+    verify.property(name: "replay_determinism", seed: 707u64, trials: 200u64) { mut t =>
+        let kind_a: u64 = t.pick(5u64)
+        let kind_b: u64 = t.pick(5u64)
+        let kind_c: u64 = t.pick(5u64)
+        let att_a: u64 = 1 + t.pick(3u64)
+        let att_b: u64 = 1 + t.pick(2u64)
+        let task_a = bloodgate.core.TaskSpec {
+            id: "a"
+            kind: prop_kind(kind_a)
+            deps: Vec.new<str>()
+            caps: Vec.new<bloodgate.core.Cap>()
+            retry: bloodgate.core.RetrySpec { max_attempts: att_a, base_delay_ms: 10, max_delay_ms: 100 }
+            timeout_ms: 0
+            payload: "pa"
+        }
+        let task_b = bloodgate.core.TaskSpec {
+            id: "b"
+            kind: prop_kind(kind_b)
+            deps: ["a"].to_vec()
+            caps: Vec.new<bloodgate.core.Cap>()
+            retry: bloodgate.core.RetrySpec { max_attempts: att_b, base_delay_ms: 10, max_delay_ms: 100 }
+            timeout_ms: 0
+            payload: "pb"
+        }
+        let task_c = bloodgate.core.TaskSpec {
+            id: "c"
+            kind: prop_kind(kind_c)
+            deps: ["b"].to_vec()
+            caps: Vec.new<bloodgate.core.Cap>()
+            retry: bloodgate.core.RetrySpec { max_attempts: 1, base_delay_ms: 0, max_delay_ms: 0 }
+            timeout_ms: 0
+            payload: "pc"
+        }
+        let spec = bloodgate.core.WorkflowSpec {
+            schema_version: 1
+            name: "prop_replay"
+            declared_caps: Vec.new<bloodgate.core.Cap>()
+            tasks: [task_a, task_b, task_c].to_vec()
+        }
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let live = bloodgate.runtime.run_workflow(spec.clone(), "run-prop", "prop", "prop.wal") ?? bloodgate.core.fresh_snapshot()
+            let text = bloodgate.journal.read_wal_text("prop.wal") ?? ""
+            let parsed = bloodgate.journal.parse_wal(text.clone()) ?? fresh_parsed()
+            let replayed = bloodgate.journal.replay_events(spec.clone(), parsed.events.clone(), "run-prop") ?? bloodgate.core.fresh_snapshot()
+            live.last_seq > 0 && live == replayed
+        }
+    }
+}
