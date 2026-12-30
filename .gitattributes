@@ -1,0 +1,3 @@
+# GitHub Linguist does not recognize `.blood` yet; hide helper shell scripts
+# so the repository language bar does not misleadingly display "Shell 100%".
+scripts/*.sh linguist-detectable=false

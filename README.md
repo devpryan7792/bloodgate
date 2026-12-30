@@ -5,6 +5,7 @@
 **A deterministic, capability-sandboxed DAG workflow engine written in Blood.**<br>
 Compile-time capability ceilings, crash-recoverable append-only replay, and exhaustively model-checked state transitions — the userspace companion to [Kurogane](https://github.com/devpryan7792/kurogane).
 
+[![CI](https://github.com/devpryan7792/bloodgate/actions/workflows/ci.yml/badge.svg)](https://github.com/devpryan7792/bloodgate/actions)
 ![Status](https://img.shields.io/badge/status-v0.1.0-brightgreen)
 ![Blood](https://img.shields.io/badge/Blood-v0.0.28-crimson)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -38,7 +39,7 @@ Compile-time capability ceilings, crash-recoverable append-only replay, and exha
   ┌──────────────────────────────┐
   │       apps/bloodgate         │  CLI root (only package with Host cap)
   │  validate · plan · run ·     │  Wires provide { std.sys.Host } or fakes
-  │  replay · inspect · verify   │
+  │  replay · inspect · version  │
   └──────────────┬───────────────┘
                  │
        ┌─────────┼──────────┬────────────────┐
