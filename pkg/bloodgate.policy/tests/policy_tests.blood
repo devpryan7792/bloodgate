@@ -1,0 +1,72 @@
+namespace bloodgate.policy
+
+priv fn task(id: str, kind: str, caps: Vec<bloodgate.core.Cap>, attempts: u64) -> bloodgate.core.TaskSpec {
+    bloodgate.core.TaskSpec {
+        id: id.clone()
+        kind: kind.clone()
+        deps: Vec.new<str>()
+        caps: caps.clone()
+        retry: bloodgate.core.RetrySpec { max_attempts: attempts, base_delay_ms: 0, max_delay_ms: 0 }
+        timeout_ms: 0
+        payload: ""
+    }
+}
+
+priv fn wf(declared: Vec<bloodgate.core.Cap>, tasks: Vec<bloodgate.core.TaskSpec>) -> bloodgate.core.WorkflowSpec {
+    bloodgate.core.WorkflowSpec {
+        schema_version: 1
+        name: "test_wf"
+        declared_caps: declared.clone()
+        tasks: tasks.clone()
+    }
+}
+
+test "strict_default allows a Clock-only workflow" {
+    let spec = wf([bloodgate.core.Cap.Clock].to_vec(), [task("a", "noop", [bloodgate.core.Cap.Clock].to_vec(), 2)].to_vec())
+    assert check_workflow(spec, strict_default())? == ()
+}
+
+test "workflow declared caps exceeding ceiling rejected" {
+    let spec = wf([bloodgate.core.Cap.Net].to_vec(), [task("a", "noop", [bloodgate.core.Cap.Net].to_vec(), 1)].to_vec())
+    let r = try { check_workflow(spec, strict_default())?; false } catch { PolicyError.WorkflowExceedsCeiling { .. } => true, e => fail e }
+    assert r
+}
+
+test "task cap missing from declared caps rejected" {
+    let declared: Vec<bloodgate.core.Cap> = Vec.new<bloodgate.core.Cap>()
+    let spec = wf(declared, [task("a", "noop", [bloodgate.core.Cap.Clock].to_vec(), 1)].to_vec())
+    let r = try { check_workflow(spec, strict_default())?; false } catch { PolicyError.TaskExceedsWorkflow { .. } => true, e => fail e }
+    assert r
+}
+
+test "denied task kind rejected" {
+    let spec = wf(Vec.new<bloodgate.core.Cap>(), [task("a", "shell", Vec.new<bloodgate.core.Cap>(), 1)].to_vec())
+    let r = try { check_workflow(spec, strict_default())?; false } catch { PolicyError.DeniedTaskKind { .. } => true, e => fail e }
+    assert r
+}
+
+test "task and attempt limits enforced" {
+    let tiny = PolicySpec { name: "tiny", ceiling: [bloodgate.core.Cap.Clock].to_vec(), denied_task_kinds: Vec.new<str>(), max_tasks: 1, max_attempts_per_task: 5 }
+    let two = wf(Vec.new<bloodgate.core.Cap>(), [task("a", "noop", Vec.new<bloodgate.core.Cap>(), 1), task("b", "noop", Vec.new<bloodgate.core.Cap>(), 1)].to_vec())
+    let r1 = try { check_workflow(two, tiny.clone())?; false } catch { PolicyError.TooManyTasks { .. } => true, e => fail e }
+    assert r1
+    let hot = wf(Vec.new<bloodgate.core.Cap>(), [task("a", "noop", Vec.new<bloodgate.core.Cap>(), 9)].to_vec())
+    let r2 = try { check_workflow(hot, tiny)?; false } catch { PolicyError.TooManyAttempts { .. } => true, e => fail e }
+    assert r2
+}
+
+test "zero limits mean unlimited" {
+    let open = PolicySpec { name: "open", ceiling: [bloodgate.core.Cap.Clock].to_vec(), denied_task_kinds: Vec.new<str>(), max_tasks: 0, max_attempts_per_task: 0 }
+    let spec = wf(Vec.new<bloodgate.core.Cap>(), [task("a", "noop", Vec.new<bloodgate.core.Cap>(), 99)].to_vec())
+    assert check_workflow(spec, open)? == ()
+}
+
+test "diff_caps dedupes and orders canonically" {
+    let required: Vec<bloodgate.core.Cap> = [bloodgate.core.Cap.Net, bloodgate.core.Cap.Clock, bloodgate.core.Cap.Net, bloodgate.core.Cap.Fs].to_vec()
+    let allowed: Vec<bloodgate.core.Cap> = [bloodgate.core.Cap.Clock].to_vec()
+    let diff = diff_caps(required, allowed)
+    assert diff.len() == 2
+    assert diff[0] == bloodgate.core.Cap.Fs
+    assert diff[1] == bloodgate.core.Cap.Net
+    assert diff_caps([bloodgate.core.Cap.Clock].to_vec(), [bloodgate.core.Cap.Clock].to_vec()).is_empty()
+}

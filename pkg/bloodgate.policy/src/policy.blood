@@ -1,0 +1,34 @@
+namespace bloodgate.policy
+
+/// Operator-controlled capability ceiling. A workflow is authorized only
+/// when `task.caps ⊆ workflow.declared_caps ⊆ policy.ceiling` (INV-2).
+@derive(Eq, Show, std.Json)
+pub struct PolicySpec {
+    pub name: str
+    pub ceiling: Vec<bloodgate.core.Cap>
+    pub denied_task_kinds: Vec<str>
+    pub max_tasks: u64
+    pub max_attempts_per_task: u64
+}
+
+/// Structured policy denial reasons, each naming the offending cap/task/kind.
+@derive(Show)
+pub enum PolicyError {
+    WorkflowExceedsCeiling { cap: bloodgate.core.Cap, policy_name: str }
+    TaskExceedsWorkflow { task_id: str, cap: bloodgate.core.Cap }
+    TaskExceedsCeiling { task_id: str, cap: bloodgate.core.Cap, policy_name: str }
+    DeniedTaskKind { task_id: str, kind: str }
+    TooManyTasks { got: u64, max: u64 }
+    TooManyAttempts { task_id: str, got: u64, max: u64 }
+}
+
+/// Built-in strict policy used when `--policy` is omitted: Clock only.
+pub fn strict_default() -> PolicySpec {
+    PolicySpec {
+        name: "strict_default"
+        ceiling: [bloodgate.core.Cap.Clock].to_vec()
+        denied_task_kinds: ["shell", "exec", "net_raw"].to_vec()
+        max_tasks: 128
+        max_attempts_per_task: 5
+    }
+}

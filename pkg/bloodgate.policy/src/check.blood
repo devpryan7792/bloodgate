@@ -1,0 +1,57 @@
+namespace bloodgate.policy
+
+/// Whether `caps` contains `cap`.
+pub fn cap_contains(caps: Vec<bloodgate.core.Cap>, cap: bloodgate.core.Cap) -> bool {
+    caps.contains(cap)
+}
+
+/// Capabilities in `required` missing from `allowed`, deduplicated and in
+/// canonical capability order (Fs, Net, Process, Env, Stdio, Tty, Clock,
+/// Random, Db, Scheduler).
+pub fn diff_caps(required: Vec<bloodgate.core.Cap>, allowed: Vec<bloodgate.core.Cap>) -> Vec<bloodgate.core.Cap> {
+    let canonical: Vec<bloodgate.core.Cap> = [bloodgate.core.Cap.Fs, bloodgate.core.Cap.Net, bloodgate.core.Cap.Process, bloodgate.core.Cap.Env, bloodgate.core.Cap.Stdio, bloodgate.core.Cap.Tty, bloodgate.core.Cap.Clock, bloodgate.core.Cap.Random, bloodgate.core.Cap.Db, bloodgate.core.Cap.Scheduler].to_vec()
+    let missing: Vec<bloodgate.core.Cap> = Vec.new<bloodgate.core.Cap>()
+    for cap in canonical.clone() {
+        if required.contains(cap) && !allowed.contains(cap) {
+            missing.push(cap)
+        }
+    }
+    missing
+}
+
+priv fn first_missing(required: Vec<bloodgate.core.Cap>, allowed: Vec<bloodgate.core.Cap>) -> Option<bloodgate.core.Cap> {
+    let diff = diff_caps(required.clone(), allowed.clone())
+    if diff.is_empty() {
+        .None
+    } else {
+        .Some(diff[0])
+    }
+}
+
+/// Enforce INV-2 for a workflow under a policy. Run after `build_dag`
+/// succeeds and before any journal write (denied workflows touch no disk).
+pub fn check_workflow(spec: bloodgate.core.WorkflowSpec, policy: PolicySpec) -> () fails { PolicyError } {
+    if policy.max_tasks > 0 && spec.tasks.len() > policy.max_tasks {
+        fail .TooManyTasks { got: spec.tasks.len(), max: policy.max_tasks }
+    }
+    let declared_missing = first_missing(spec.declared_caps, policy.ceiling)
+    if declared_missing is .Some(cap) {
+        fail .WorkflowExceedsCeiling { cap, policy_name: policy.name.clone() }
+    }
+    for t in spec.tasks.clone() {
+        if policy.denied_task_kinds.contains(t.kind.clone()) {
+            fail .DeniedTaskKind { task_id: t.id.clone(), kind: t.kind.clone() }
+        }
+        if policy.max_attempts_per_task > 0 && t.retry.max_attempts > policy.max_attempts_per_task {
+            fail .TooManyAttempts { task_id: t.id.clone(), got: t.retry.max_attempts, max: policy.max_attempts_per_task }
+        }
+        let task_missing = first_missing(t.caps, spec.declared_caps)
+        if task_missing is .Some(cap) {
+            fail .TaskExceedsWorkflow { task_id: t.id.clone(), cap }
+        }
+        let ceiling_missing = first_missing(t.caps, policy.ceiling)
+        if ceiling_missing is .Some(cap) {
+            fail .TaskExceedsCeiling { task_id: t.id.clone(), cap, policy_name: policy.name.clone() }
+        }
+    }
+}
