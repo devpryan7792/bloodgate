@@ -1,5 +1,53 @@
 namespace bloodgate
 
+/// CLI dispatch. `apps/bloodgate` is the only package allowed to
+/// `provide { std.sys.Host }` (composition root for Fs/Clock/Stdio/Env).
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let parsed = parse_args(args.clone())
+    if !parsed.parse_error.is_empty() {
+        report_error(parsed.parse_error.clone(), parsed.json, 2)?
+        return 2u8
+    }
+    if parsed.verb.is_empty() {
+        emit(USAGE)?
+        return 2u8
+    }
+    if parsed.verb == "help" || parsed.verb == "--help" || parsed.verb == "-h" {
+        emit(USAGE)?
+        return 0u8
+    }
+    if parsed.verb == "version" {
+        emit("bloodgate 0.1.0 (blood 0.0.28, schema v1)\n")?
+        return 0u8
+    }
+    if parsed.verb == "validate" {
+        return cmd_validate(parsed.clone())?
+    }
+    if parsed.verb == "plan" {
+        return cmd_plan(parsed.clone())?
+    }
+    if parsed.verb == "run" {
+        return cmd_run(parsed.clone())?
+    }
+    if parsed.verb == "replay" {
+        return cmd_replay(parsed.clone())?
+    }
+    if parsed.verb == "inspect" {
+        return cmd_inspect(parsed.clone())?
+    }
+    report_error("unknown command ${parsed.verb.clone()}", parsed.json, 2)?
+    emit(USAGE)?
+    2u8
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } { 0 }
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let code: u8 = try {
+            dispatch(args.clone())?
+        } catch {
+            std.sys.IoError { .. } => 6u8
+        }
+        code
+    }
 }

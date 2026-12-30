@@ -1,0 +1,132 @@
+namespace bloodgate
+
+/// Escape a string for embedding inside a JSON string literal.
+pub fn esc_json(s: str) -> str {
+    let step1 = s.replace("\\", "\\\\")
+    let step2 = step1.replace("\"", "\\\"")
+    let step3 = step2.replace("\n", "\\n")
+    let step4 = step3.replace("\r", "\\r")
+    step4.replace("\t", "\\t")
+}
+
+/// `"Clock, Fs"` style capability list, or `"none"` when empty.
+pub fn caps_join(caps: Vec<bloodgate.core.Cap>) -> str {
+    if caps.is_empty() {
+        return "none"
+    }
+    let names: Vec<str> = Vec.new<str>()
+    for cap in caps.clone() {
+        names.push(bloodgate.core.cap_name(cap))
+    }
+    std.text.join(names, ", ")
+}
+
+/// JSON array of capability names: `["Clock"]` or `[]`.
+pub fn caps_json(caps: Vec<bloodgate.core.Cap>) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    for cap in caps.clone() {
+        let name = bloodgate.core.cap_name(cap)
+        parts.push("\"${esc_json(name)}\"")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Task deps display: `a, b` or `-`.
+pub fn deps_join(deps: Vec<str>) -> str {
+    if deps.is_empty() {
+        "-"
+    } else {
+        std.text.join(deps.clone(), ", ")
+    }
+}
+
+/// JSON array of strings.
+pub fn str_array_json(values: Vec<str>) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    for v in values.clone() {
+        parts.push("\"${esc_json(v)}\"")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Human `plan` output (see docs/API_AND_CLI.md sample).
+pub fn plan_text(spec: bloodgate.core.WorkflowSpec, dag: bloodgate.core.Dag, policy: bloodgate.policy.PolicySpec) -> str {
+    let out: str = ""
+    out.push("workflow : ${spec.name} (schema v${spec.schema_version}, ${spec.tasks.len()} tasks)\n")
+    out.push("policy   : ${policy.name} (ceiling: [${caps_join(policy.ceiling.clone())}])\n")
+    out.push("order    :\n")
+    for pos in 0..dag.topo_order.len() {
+        let idx = dag.topo_order[pos]
+        let t = dag.tasks[idx].clone()
+        out.push("  ${pos + 1}. ${t.id} [caps: ${caps_join(t.caps.clone())}] deps: ${deps_join(t.deps.clone())} retry: ${t.retry.max_attempts}\n")
+    }
+    out.push("status   : VALID\n")
+    out
+}
+
+/// `plan --json` output.
+pub fn plan_json(spec: bloodgate.core.WorkflowSpec, dag: bloodgate.core.Dag, policy: bloodgate.policy.PolicySpec) -> str {
+    let items: Vec<str> = Vec.new<str>()
+    for pos in 0..dag.topo_order.len() {
+        let idx = dag.topo_order[pos]
+        let t = dag.tasks[idx].clone()
+        items.push("{\"id\":\"${esc_json(t.id.clone())}\",\"kind\":\"${esc_json(t.kind.clone())}\",\"caps\":${caps_json(t.caps.clone())},\"deps\":${str_array_json(t.deps.clone())},\"retry\":${t.retry.max_attempts}}")
+    }
+    "{\"ok\":true,\"workflow\":\"${esc_json(spec.name.clone())}\",\"policy\":\"${esc_json(policy.name.clone())}\",\"order\":[${std.text.join(items, ",")}]}"
+}
+
+/// Human snapshot output shared by `run` and `replay`.
+pub fn snapshot_text(snap: bloodgate.core.RunSnapshot) -> str {
+    let out: str = ""
+    out.push("run      : ${snap.run_id}\n")
+    out.push("workflow : ${snap.workflow_name}\n")
+    out.push("digest   : ${snap.workflow_digest}\n")
+    out.push("policy   : ${snap.policy_name}\n")
+    out.push("seq      : ${snap.last_seq}\n")
+    out.push("state    : ${bloodgate.core.run_state_name(snap.run_state)}\n")
+    out.push("tasks    :\n")
+    for ts in snap.tasks.clone() {
+        out.push("  ${ts.task_id} ${bloodgate.core.task_state_name(ts.state)} commits=${ts.commits}\n")
+    }
+    out
+}
+
+/// Snapshot JSON output shared by `run --json` and `replay --json`.
+pub fn snapshot_json(snap: bloodgate.core.RunSnapshot) -> str {
+    let items: Vec<str> = Vec.new<str>()
+    for ts in snap.tasks.clone() {
+        let state_name = bloodgate.core.task_state_name(ts.state)
+        items.push("{\"task_id\":\"${esc_json(ts.task_id.clone())}\",\"state\":\"$state_name\",\"commits\":${ts.commits}}")
+    }
+    "{\"ok\":true,\"run_id\":\"${esc_json(snap.run_id.clone())}\",\"workflow\":\"${esc_json(snap.workflow_name.clone())}\",\"workflow_digest\":\"${esc_json(snap.workflow_digest.clone())}\",\"policy\":\"${esc_json(snap.policy_name.clone())}\",\"run_state\":\"${bloodgate.core.run_state_name(snap.run_state)}\",\"last_seq\":${snap.last_seq},\"tasks\":[${std.text.join(items, ",")}]}"
+}
+
+/// Attempt number carried by an event, or `0` for run-level events.
+pub fn event_attempt(ev: bloodgate.core.WalEvent) -> u64 {
+    match ev {
+        .TaskStarted { attempt, .. } => attempt
+        .TaskSucceeded { attempt, .. } => attempt
+        .TaskRetryScheduled { attempt, .. } => attempt
+        .TaskInterrupted { attempt, .. } => attempt
+        .TaskFailed { attempt, .. } => attempt
+        _ => 0
+    }
+}
+
+/// One `inspect` frame line (human output).
+pub fn frame_text(seq: u64, crc: str, ev: bloodgate.core.WalEvent) -> str {
+    let kind = bloodgate.core.event_kind_name(ev.clone())
+    let task_id = bloodgate.core.event_task_id(ev.clone())
+    let attempt = event_attempt(ev.clone())
+    let time_ms = bloodgate.core.event_time_ms(ev.clone())
+    "seq=$seq crc=$crc kind=$kind task=$task_id attempt=$attempt time_ms=$time_ms\n"
+}
+
+/// One `inspect` frame as a JSON object (no trailing newline).
+pub fn frame_json(seq: u64, crc: str, ev: bloodgate.core.WalEvent) -> str {
+    let kind = bloodgate.core.event_kind_name(ev.clone())
+    let task_id = bloodgate.core.event_task_id(ev.clone())
+    let attempt = event_attempt(ev.clone())
+    let time_ms = bloodgate.core.event_time_ms(ev.clone())
+    "{\"seq\":$seq,\"crc\":\"${esc_json(crc.clone())}\",\"kind\":\"$kind\",\"task_id\":\"${esc_json(task_id.clone())}\",\"attempt\":$attempt,\"time_ms\":$time_ms}"
+}

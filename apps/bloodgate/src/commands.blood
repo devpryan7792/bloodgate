@@ -1,0 +1,436 @@
+namespace bloodgate
+
+/// Parsed CLI arguments (manual parsing; see ADR-011 in docs/DECISIONS.md).
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub verb: str
+    pub positional: Vec<str>
+    pub policy_path: str
+    pub wal_path: str
+    pub run_id: str
+    pub json: bool
+    pub parse_error: str
+}
+
+/// Parse argv (excluding program name, matching `std.os.args()`).
+pub fn parse_args(args: Vec<str>) -> CliArgs {
+    let verb: str = ""
+    let positional: Vec<str> = Vec.new<str>()
+    let policy_path: str = ""
+    let wal_path: str = ""
+    let run_id: str = ""
+    let json_flag: bool = false
+    let parse_error: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        if tok == "--json" {
+            json_flag = true
+            i += 1
+            continue
+        }
+        if tok == "--policy" || tok == "--wal" || tok == "--run-id" {
+            if i + 1 >= args.len() {
+                parse_error = "missing value for $tok"
+                break
+            }
+            let value = args[i + 1].clone()
+            if tok == "--policy" {
+                policy_path = value.clone()
+            }
+            if tok == "--wal" {
+                wal_path = value.clone()
+            }
+            if tok == "--run-id" {
+                run_id = value.clone()
+            }
+            i += 2
+            continue
+        }
+        if tok.starts_with("--") {
+            parse_error = "unknown flag $tok"
+            break
+        }
+        if verb.is_empty() {
+            verb = tok.clone()
+        } else {
+            positional.push(tok.clone())
+        }
+        i += 1
+    }
+    CliArgs {
+        verb
+        positional
+        policy_path
+        wal_path
+        run_id
+        json: json_flag
+        parse_error: parse_error.clone()
+    }
+}
+
+pub const USAGE: str = "usage: bloodgate <validate|plan|run|replay|inspect|version> [args]\n  bloodgate validate <workflow.json> [--policy <policy.json>] [--json]\n  bloodgate plan     <workflow.json> [--policy <policy.json>] [--json]\n  bloodgate run      <workflow.json> --wal <path> [--policy <policy.json>] [--run-id <id>] [--json]\n  bloodgate replay   <workflow.json> --wal <path> [--policy <policy.json>] [--json]\n  bloodgate inspect  <path.wal> [--json]\n  bloodgate version\n"
+
+/// Emit text to stdout.
+pub fn emit(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+/// Report an error in human (stderr) or JSON (stdout) form.
+pub fn report_error(msg: str, json_flag: bool, code: u8) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json_flag {
+        emit("{\"ok\":false,\"error\":\"${esc_json(msg.clone())}\",\"code\":$code}\n")?
+    } else {
+        std.sys.Stdio.eprintln("bloodgate: $msg")
+    }
+}
+
+priv fn load_spec(path: str, json_flag: bool) -> Result<bloodgate.core.WorkflowSpec, u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let loaded = try {
+        let text = std.sys.Fs.read_text(path)?
+        let spec = std.json.decode<bloodgate.core.WorkflowSpec>(text)?
+        .Ok(spec)
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("bloodgate: cannot read $p")
+            .Err(6u8)
+        }
+        std.Malformed { .. } => {
+            report_error("malformed UTF-8 in $path", json_flag, 2)?
+            .Err(2u8)
+        }
+        std.json.Bad { .. } => {
+            report_error("invalid JSON in $path", json_flag, 2)?
+            .Err(2u8)
+        }
+    }
+    loaded
+}
+
+priv fn load_policy(args: CliArgs) -> Result<bloodgate.policy.PolicySpec, u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.policy_path.is_empty() {
+        return .Ok(bloodgate.policy.strict_default())
+    }
+    let loaded = try {
+        let text = std.sys.Fs.read_text(args.policy_path.clone())?
+        let policy = std.json.decode<bloodgate.policy.PolicySpec>(text)?
+        .Ok(policy)
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("bloodgate: cannot read $p")
+            .Err(6u8)
+        }
+        std.Malformed { .. } => {
+            report_error("malformed UTF-8 in policy", args.json, 2)?
+            .Err(2u8)
+        }
+        std.json.Bad { .. } => {
+            report_error("invalid policy JSON", args.json, 2)?
+            .Err(2u8)
+        }
+    }
+    loaded
+}
+
+/// Shared validate pipeline: load spec+policy, build DAG (exit 3),
+/// check policy ceiling (exit 4). On success returns spec, dag, policy.
+priv fn prepare(args: CliArgs) -> Result<Prepared, u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.positional.is_empty() {
+        report_error("missing workflow path", args.json, 2)?
+        return .Err(2u8)
+    }
+    let path = args.positional[0].clone()
+    let spec_outer = try load_spec(path, args.json)
+    let spec_inner: Result<bloodgate.core.WorkflowSpec, u8> = match spec_outer {
+        .Ok(r) => r
+        .Err(_) => return .Err(6u8)
+    }
+    let spec: bloodgate.core.WorkflowSpec = match spec_inner {
+        .Ok(s) => s
+        .Err(code) => return .Err(code)
+    }
+    let policy_outer = try load_policy(args.clone())
+    let policy_inner: Result<bloodgate.policy.PolicySpec, u8> = match policy_outer {
+        .Ok(r) => r
+        .Err(_) => return .Err(6u8)
+    }
+    let policy: bloodgate.policy.PolicySpec = match policy_inner {
+        .Ok(p) => p
+        .Err(code) => return .Err(code)
+    }
+    let dag_try = try bloodgate.core.build_dag(spec.clone())
+    let dag: bloodgate.core.Dag = match dag_try {
+        .Ok(d) => d
+        .Err(err) => {
+            report_error("$err", args.json, 3)?
+            return .Err(3u8)
+        }
+    }
+    let check_try = try bloodgate.policy.check_workflow(spec.clone(), policy.clone())
+    match check_try {
+        .Ok(_) => .Ok(Prepared { spec: spec.clone(), dag: dag.clone(), policy: policy.clone() })
+        .Err(err) => {
+            report_error("$err", args.json, 4)?
+            .Err(4u8)
+        }
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn default_run_id() -> str needs { std.sys.Clock } {
+    "run-${now_ms()}"
+}
+
+/// Spec + DAG + policy bundle produced by the shared prepare pipeline.
+@derive(Eq, Show)
+pub struct Prepared {
+    pub spec: bloodgate.core.WorkflowSpec
+    pub dag: bloodgate.core.Dag
+    pub policy: bloodgate.policy.PolicySpec
+}
+
+priv fn run_mapped(spec: bloodgate.core.WorkflowSpec, run_id: str, policy_name: str, wal_path: str, json_flag: bool) -> Result<bloodgate.core.RunSnapshot, u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let ran = try {
+        let snap = bloodgate.runtime.run_workflow(spec, run_id.clone(), policy_name.clone(), wal_path.clone())?
+        .Ok(snap)
+    } catch {
+        bloodgate.core.CoreError.InvalidId { .. } | bloodgate.core.CoreError.EmptyWorkflow | bloodgate.core.CoreError.DuplicateTaskId { .. } | bloodgate.core.CoreError.DanglingDep { .. } | bloodgate.core.CoreError.SelfDependency { .. } | bloodgate.core.CoreError.CycleDetected { .. } | bloodgate.core.CoreError.InvalidRetryPolicy { .. } | bloodgate.core.CoreError.InvalidTransition { .. } | bloodgate.core.CoreError.UnknownTask { .. } | bloodgate.core.CoreError.SchemaVersionMismatch { .. } => {
+            report_error("invalid WAL state during run", json_flag, 5)?
+            .Err(5u8)
+        }
+        bloodgate.journal.JournalError.BadMagic { .. } | bloodgate.journal.JournalError.BadCrc { .. } | bloodgate.journal.JournalError.BadJson { .. } | bloodgate.journal.JournalError.CorruptInteriorFrame { .. } | bloodgate.journal.JournalError.SequenceMismatch { .. } | bloodgate.journal.JournalError.WorkflowDigestMismatch { .. } | bloodgate.journal.JournalError.RunIdMismatch { .. } => {
+            report_error("WAL error during run", json_flag, 5)?
+            .Err(5u8)
+        }
+        std.Malformed { .. } => {
+            report_error("malformed WAL during run", json_flag, 5)?
+            .Err(5u8)
+        }
+        e => fail e
+    }
+    ran
+}
+
+priv fn load_wal_mapped(path: str, json_flag: bool) -> Result<bloodgate.journal.ParsedWal, u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let loaded = try {
+        let parsed = bloodgate.journal.load_wal_readonly(path)?
+        .Ok(parsed)
+    } catch {
+        std.Malformed { .. } => {
+            report_error("malformed WAL file", json_flag, 5)?
+            .Err(5u8)
+        }
+        bloodgate.journal.JournalError.BadMagic { .. } | bloodgate.journal.JournalError.BadCrc { .. } | bloodgate.journal.JournalError.BadJson { .. } | bloodgate.journal.JournalError.CorruptInteriorFrame { .. } | bloodgate.journal.JournalError.SequenceMismatch { .. } | bloodgate.journal.JournalError.WorkflowDigestMismatch { .. } | bloodgate.journal.JournalError.RunIdMismatch { .. } => {
+            report_error("WAL corruption", json_flag, 5)?
+            .Err(5u8)
+        }
+        e => fail e
+    }
+    loaded
+}
+
+priv fn replay_mapped(spec: bloodgate.core.WorkflowSpec, events: Vec<bloodgate.core.WalEvent>, json_flag: bool) -> Result<bloodgate.core.RunSnapshot, u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let folded = try {
+        let snap = bloodgate.journal.replay_events(spec, events, "")?
+        .Ok(snap)
+    } catch {
+        bloodgate.core.CoreError.InvalidId { .. } | bloodgate.core.CoreError.EmptyWorkflow | bloodgate.core.CoreError.DuplicateTaskId { .. } | bloodgate.core.CoreError.DanglingDep { .. } | bloodgate.core.CoreError.SelfDependency { .. } | bloodgate.core.CoreError.CycleDetected { .. } | bloodgate.core.CoreError.InvalidRetryPolicy { .. } | bloodgate.core.CoreError.InvalidTransition { .. } | bloodgate.core.CoreError.UnknownTask { .. } | bloodgate.core.CoreError.SchemaVersionMismatch { .. } => {
+            report_error("invalid event sequence in WAL", json_flag, 5)?
+            .Err(5u8)
+        }
+        bloodgate.journal.JournalError.BadMagic { .. } | bloodgate.journal.JournalError.BadCrc { .. } | bloodgate.journal.JournalError.BadJson { .. } | bloodgate.journal.JournalError.CorruptInteriorFrame { .. } | bloodgate.journal.JournalError.SequenceMismatch { .. } | bloodgate.journal.JournalError.WorkflowDigestMismatch { .. } | bloodgate.journal.JournalError.RunIdMismatch { .. } => {
+            report_error("WAL digest or sequence mismatch", json_flag, 5)?
+            .Err(5u8)
+        }
+    }
+    folded
+}
+
+/// `validate` verb.
+pub fn cmd_validate(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let prepared_try = try prepare(args.clone())
+    let prepared: Result<Prepared, u8> = match prepared_try {
+        .Ok(r) => r
+        .Err(_) => return 6u8
+    }
+    match prepared {
+        .Ok(packed) => {
+            let spec = packed.spec.clone()
+            if args.json {
+                emit("{\"ok\":true,\"workflow\":\"${esc_json(spec.name.clone())}\",\"tasks\":${spec.tasks.len()}}\n")?
+            } else {
+                emit("OK ${spec.name} (${spec.tasks.len()} tasks)\n")?
+            }
+            0u8
+        }
+        .Err(code) => code
+    }
+}
+
+/// `plan` verb.
+pub fn cmd_plan(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let prepared_try = try prepare(args.clone())
+    let prepared: Result<Prepared, u8> = match prepared_try {
+        .Ok(r) => r
+        .Err(_) => return 6u8
+    }
+    match prepared {
+        .Ok(packed) => {
+            if args.json {
+                emit("${plan_json(packed.spec.clone(), packed.dag.clone(), packed.policy.clone())}\n")?
+            } else {
+                emit(plan_text(packed.spec.clone(), packed.dag.clone(), packed.policy.clone()))?
+            }
+            0u8
+        }
+        .Err(code) => code
+    }
+}
+
+/// `run` verb.
+pub fn cmd_run(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.wal_path.is_empty() {
+        report_error("run requires --wal <path>", args.json, 2)?
+        return 2u8
+    }
+    let prepared_try = try prepare(args.clone())
+    let prepared: Result<Prepared, u8> = match prepared_try {
+        .Ok(r) => r
+        .Err(_) => return 6u8
+    }
+    let packed = match prepared {
+        .Ok(p) => p
+        .Err(code) => return code
+    }
+    let spec = packed.spec.clone()
+    let policy = packed.policy.clone()
+    let run_id: str = if args.run_id.is_empty() { default_run_id() } else { args.run_id.clone() }
+    let id_try = try bloodgate.core.validate_id(run_id.clone())
+    match id_try {
+        .Ok(_) => {}
+        .Err(err) => {
+            report_error("$err", args.json, 2)?
+            return 2u8
+        }
+    }
+    let ran_try = try run_mapped(spec, run_id.clone(), policy.name.clone(), args.wal_path.clone(), args.json)
+    let ran: Result<bloodgate.core.RunSnapshot, u8> = match ran_try {
+        .Ok(r) => r
+        .Err(_) => return 6u8
+    }
+    match ran {
+        .Ok(snap) => {
+            if args.json {
+                emit("${snapshot_json(snap.clone())}\n")?
+            } else {
+                emit(snapshot_text(snap.clone()))?
+            }
+            if snap.run_state is .Failed { .. } {
+                1u8
+            } else {
+                0u8
+            }
+        }
+        .Err(code) => code
+    }
+}
+
+/// `replay` verb: offline fold only, never executes handlers (INV-5).
+pub fn cmd_replay(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.wal_path.is_empty() {
+        report_error("replay requires --wal <path>", args.json, 2)?
+        return 2u8
+    }
+    if args.positional.is_empty() {
+        report_error("missing workflow path", args.json, 2)?
+        return 2u8
+    }
+    let spec_outer = try load_spec(args.positional[0].clone(), args.json)
+    let spec_inner: Result<bloodgate.core.WorkflowSpec, u8> = match spec_outer {
+        .Ok(r) => r
+        .Err(_) => return 6u8
+    }
+    let spec: bloodgate.core.WorkflowSpec = match spec_inner {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let policy_outer = try load_policy(args.clone())
+    let policy_loaded: Result<bloodgate.policy.PolicySpec, u8> = match policy_outer {
+        .Ok(r) => r
+        .Err(_) => return 6u8
+    }
+    match policy_loaded {
+        .Ok(_) => {}
+        .Err(code) => return code
+    }
+    let parsed_try2 = try load_wal_mapped(args.wal_path.clone(), args.json)
+    let parsed_mapped: Result<bloodgate.journal.ParsedWal, u8> = match parsed_try2 {
+        .Ok(r) => r
+        .Err(_) => return 6u8
+    }
+    let parsed_ok = match parsed_mapped {
+        .Ok(p) => p
+        .Err(code) => return code
+    }
+    let folded_try = try replay_mapped(spec.clone(), parsed_ok.events.clone(), args.json)
+    let folded: Result<bloodgate.core.RunSnapshot, u8> = match folded_try {
+        .Ok(r) => r
+        .Err(_) => return 6u8
+    }
+    match folded {
+        .Ok(snap) => {
+            if args.json {
+                emit("${snapshot_json(snap.clone())}\n")?
+            } else {
+                emit(snapshot_text(snap.clone()))?
+            }
+            0u8
+        }
+        .Err(code) => code
+    }
+}
+
+/// `inspect` verb: list WAL frames without a workflow file.
+pub fn cmd_inspect(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.positional.is_empty() {
+        report_error("missing wal path", args.json, 2)?
+        return 2u8
+    }
+    let path = args.positional[0].clone()
+    let present = std.sys.Fs.exists(path.clone())?
+    if !present {
+        report_error("cannot read $path", args.json, 6)?
+        return 6u8
+    }
+    let text = bloodgate.journal.read_wal_text(path.clone()) ?? ""
+    let parsed_try = try bloodgate.journal.parse_wal(text.clone())
+    match parsed_try {
+        .Err(err) => {
+            report_error("$err", args.json, 5)?
+            5u8
+        }
+        .Ok(parsed) => {
+            if args.json {
+                let items: Vec<str> = Vec.new<str>()
+                for ev in parsed.events.clone() {
+                    let seq = bloodgate.core.event_seq(ev.clone())
+                    let json = std.json.encode<bloodgate.core.WalEvent>(ev.clone())
+                    let crc = bloodgate.journal.crc32c_hex(std.bytes.of_str(json.clone()))
+                    items.push(frame_json(seq, crc.clone(), ev.clone()))
+                }
+                emit("{\"ok\":true,\"frames\":[${std.text.join(items, ",")}],\"count\":${parsed.events.len()},\"torn_tail\":${parsed.torn_tail}}\n")?
+            } else {
+                for ev in parsed.events.clone() {
+                    let seq = bloodgate.core.event_seq(ev.clone())
+                    let json = std.json.encode<bloodgate.core.WalEvent>(ev.clone())
+                    let crc = bloodgate.journal.crc32c_hex(std.bytes.of_str(json.clone()))
+                    emit(frame_text(seq, crc.clone(), ev.clone()))?
+                }
+            }
+            0u8
+        }
+    }
+}
