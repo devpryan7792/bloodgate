@@ -1,0 +1,259 @@
+namespace bloodgate.runtime
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn append_and_apply(mut snap: bloodgate.core.RunSnapshot, spec: bloodgate.core.WorkflowSpec, wal_path: str, ev: bloodgate.core.WalEvent) -> () needs { std.sys.Fs } fails { bloodgate.core.CoreError, std.sys.IoError } {
+    bloodgate.journal.append_event(wal_path, ev.clone())?
+    bloodgate.core.apply_event(mut snap, spec, ev)?
+}
+
+priv fn deps_all_succeeded(snap: bloodgate.core.RunSnapshot, spec: bloodgate.core.WorkflowSpec, idx: u64) -> bool {
+    for dep in spec.tasks[idx].deps.clone() {
+        let found = bloodgate.core.snapshot_index(snap, dep.clone())
+        let .Some(di) = found else { return false }
+        if snap.tasks[di].state is .Succeeded { .. } {
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn first_failed_dep(snap: bloodgate.core.RunSnapshot, spec: bloodgate.core.WorkflowSpec, idx: u64) -> str {
+    for dep in spec.tasks[idx].deps.clone() {
+        let found = bloodgate.core.snapshot_index(snap, dep.clone())
+        let .Some(di) = found else { continue }
+        let st = snap.tasks[di].state
+        if st is .Failed { .. } {
+            return dep.clone()
+        }
+        if st is .Skipped {
+            return dep.clone()
+        }
+    }
+    ""
+}
+
+/// Execute a workflow deterministically, appending every event to the WAL
+/// before acting on it (INV-3). Retries use virtual-time stepping: when no
+/// task is ready but retries are pending, virtual time fast-forwards to
+/// the earliest `ready_at_ms` instead of sleeping (ADR-010). Resuming an
+/// existing WAL first interrupts any unfinished `TaskStarted` attempt.
+pub fn run_workflow(spec: bloodgate.core.WorkflowSpec, run_id: str, policy_name: str, wal_path: str) -> bloodgate.core.RunSnapshot needs { std.sys.Fs, std.sys.Clock } fails { bloodgate.core.CoreError, bloodgate.journal.JournalError, std.sys.IoError, std.Malformed } {
+    let dag = bloodgate.core.build_dag(spec)?
+    let digest = bloodgate.journal.workflow_digest(spec)
+    let parsed = bloodgate.journal.load_wal(wal_path)?
+    let snap: bloodgate.core.RunSnapshot = bloodgate.core.fresh_snapshot()
+    if parsed.events.is_empty() {
+        let created = bloodgate.core.WalEvent.RunCreated {
+            seq: 1
+            run_id: run_id.clone()
+            workflow_name: spec.name.clone()
+            workflow_digest: digest.clone()
+            policy_name: policy_name.clone()
+            created_at_ms: now_ms()
+        }
+        append_and_apply(mut snap, spec, wal_path, created)?
+    } else {
+        let folded = bloodgate.journal.replay_events(spec, parsed.events.clone(), run_id.clone())?
+        snap = folded
+    }
+    if bloodgate.core.run_is_terminal(snap.run_state) {
+        return snap
+    }
+    // Crash recovery: unfinished attempts become TaskInterrupted (INV-3/4).
+    for ts in snap.tasks.clone() {
+        let st = ts.state
+        if st is .Running { attempt, .. } {
+            let ev = bloodgate.core.WalEvent.TaskInterrupted {
+                seq: bloodgate.core.next_seq(snap.clone())
+                task_id: ts.task_id.clone()
+                attempt: attempt
+                detected_at_ms: now_ms()
+            }
+            append_and_apply(mut snap, spec, wal_path, ev)?
+        }
+    }
+    let vnow: u64 = now_ms()
+    loop {
+        // Skip propagation: Pending tasks with a Failed/Skipped dep skip.
+        let changed: bool = true
+        while changed {
+            changed = false
+            for topo_pos in 0..dag.topo_order.len() {
+                let idx = dag.topo_order[topo_pos]
+                let st = snap.tasks[idx].state
+                if st is .Pending {
+                    let cause = first_failed_dep(snap.clone(), spec, idx)
+                    if !cause.is_empty() {
+                        let ev = bloodgate.core.WalEvent.TaskSkipped {
+                            seq: bloodgate.core.next_seq(snap.clone())
+                            task_id: spec.tasks[idx].id.clone()
+                            cause_task_id: cause.clone()
+                        }
+                        append_and_apply(mut snap, spec, wal_path, ev)?
+                        changed = true
+                    }
+                }
+            }
+        }
+        // Ready pick: lexicographically smallest ready task id.
+        let pick: Option<u64> = .None
+        let pick_id: str = ""
+        for topo_pos in 0..dag.topo_order.len() {
+            let idx = dag.topo_order[topo_pos]
+            let st = snap.tasks[idx].state
+            let ready_now: bool = false
+            match st {
+                .Pending => {
+                    if deps_all_succeeded(snap.clone(), spec, idx) {
+                        ready_now = true
+                    }
+                }
+                .Retrying { ready_at_ms, .. } => {
+                    if ready_at_ms <= vnow {
+                        ready_now = true
+                    }
+                }
+                _ => {}
+            }
+            if ready_now {
+                let candidate_id = spec.tasks[idx].id.clone()
+                let take: bool = false
+                match pick {
+                    .None => { take = true }
+                    .Some(_) => {
+                        if candidate_id < pick_id {
+                            take = true
+                        }
+                    }
+                }
+                if take {
+                    pick = .Some(idx)
+                    pick_id = candidate_id.clone()
+                }
+            }
+        }
+        let picked_idx: u64 = 0
+        let has_pick: bool = false
+        match pick {
+            .Some(idx) => {
+                picked_idx = idx
+                has_pick = true
+            }
+            .None => {}
+        }
+        if has_pick {
+            let task = spec.tasks[picked_idx].clone()
+            let attempt: u64 = match snap.tasks[picked_idx].state {
+                .Pending => 1
+                .Retrying { next_attempt, .. } => next_attempt
+                _ => 1
+            }
+            let key = bloodgate.core.make_idempotency_key(run_id, task.id, attempt)
+            let started_ev = bloodgate.core.WalEvent.TaskStarted {
+                seq: bloodgate.core.next_seq(snap.clone())
+                task_id: task.id.clone()
+                attempt: attempt
+                idempotency_key: key.clone()
+                started_at_ms: vnow
+            }
+            // INV-3: TaskStarted is flushed (append_event syncs) BEFORE exec.
+            append_and_apply(mut snap, spec, wal_path, started_ev)?
+            let result = exec_task(task.clone(), attempt, key.clone())
+            match result {
+                .Ok(output) => {
+                    let done_ev = bloodgate.core.WalEvent.TaskSucceeded {
+                        seq: bloodgate.core.next_seq(snap.clone())
+                        task_id: task.id.clone()
+                        attempt: attempt
+                        output_digest: bloodgate.journal.crc32c_hex(std.bytes.of_str(output.clone()))
+                        finished_at_ms: vnow
+                    }
+                    append_and_apply(mut snap, spec, wal_path, done_ev)?
+                }
+                .Err(reason) => {
+                    if attempt < task.retry.max_attempts {
+                        let delay = compute_delay_ms(task.retry, attempt, jitter_seed(key.clone()))
+                        let retry_ev = bloodgate.core.WalEvent.TaskRetryScheduled {
+                            seq: bloodgate.core.next_seq(snap.clone())
+                            task_id: task.id.clone()
+                            attempt: attempt
+                            next_attempt: attempt + 1
+                            ready_at_ms: vnow + delay
+                            reason: reason.clone()
+                        }
+                        append_and_apply(mut snap, spec, wal_path, retry_ev)?
+                    } else {
+                        let fail_ev = bloodgate.core.WalEvent.TaskFailed {
+                            seq: bloodgate.core.next_seq(snap.clone())
+                            task_id: task.id.clone()
+                            attempt: attempt
+                            reason: reason.clone()
+                            finished_at_ms: vnow
+                        }
+                        append_and_apply(mut snap, spec, wal_path, fail_ev)?
+                    }
+                }
+            }
+            continue
+        }
+        // Nothing ready: fast-forward virtual time to the next retry.
+        let next_ready: Option<u64> = .None
+        for ts in snap.tasks.clone() {
+            let st = ts.state
+            if st is .Retrying { ready_at_ms, .. } {
+                match next_ready {
+                    .None => { next_ready = .Some(ready_at_ms) }
+                    .Some(cur) => {
+                        if ready_at_ms < cur {
+                            next_ready = .Some(ready_at_ms)
+                        }
+                    }
+                }
+            }
+        }
+        match next_ready {
+            .Some(t) => {
+                vnow = t
+                continue
+            }
+            .None => {}
+        }
+        break
+    }
+    if snap.run_state is .Running {
+        let all_ok: bool = true
+        for ts in snap.tasks.clone() {
+            if ts.state is .Succeeded { .. } {
+            } else {
+                all_ok = false
+            }
+        }
+        if all_ok {
+            let done_ev = bloodgate.core.WalEvent.RunCompleted {
+                seq: bloodgate.core.next_seq(snap.clone())
+                finished_at_ms: vnow
+            }
+            append_and_apply(mut snap, spec, wal_path, done_ev)?
+        } else {
+            let failed_id: str = ""
+            for topo_pos in 0..dag.topo_order.len() {
+                let idx = dag.topo_order[topo_pos]
+                if snap.tasks[idx].state is .Failed { .. } {
+                    failed_id = spec.tasks[idx].id.clone()
+                    break
+                }
+            }
+            let fail_ev = bloodgate.core.WalEvent.RunFailed {
+                seq: bloodgate.core.next_seq(snap.clone())
+                failed_task_id: failed_id.clone()
+                finished_at_ms: vnow
+            }
+            append_and_apply(mut snap, spec, wal_path, fail_ev)?
+        }
+    }
+    snap
+}

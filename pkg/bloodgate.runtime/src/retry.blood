@@ -1,0 +1,36 @@
+namespace bloodgate.runtime
+
+/// Deterministic jitter seed derived from an idempotency key (CRC32-C
+/// mixed with SplitMix64). Recorded indirectly: the resulting
+/// `ready_at_ms` is written to the WAL, so replay never recomputes it.
+pub fn jitter_seed(idem_key: str) -> u64 {
+    let crc = bloodgate.journal.crc32c(std.bytes.of_str(idem_key.clone()))
+    std.rand.splitmix_mix(crc.to_u64() ^ 11400714819323198485)
+}
+
+/// Overflow-safe exponential backoff:
+/// `delay = min(min(base * 2^(attempt-1), max) + jitter, max)` where
+/// `jitter < raw/4 + 1`. The exponent is capped at 30 and every doubling
+/// saturates at `max_delay_ms`, so huge attempts cannot wrap `u64`.
+pub fn compute_delay_ms(retry: bloodgate.core.RetrySpec, attempt: u64, seed: u64) -> u64 {
+    if retry.max_delay_ms == 0 || retry.base_delay_ms == 0 {
+        return 0
+    }
+    let exp_raw: u64 = if attempt == 0 { 0 } else { attempt - 1 }
+    let exp: u64 = if exp_raw > 30 { 30 } else { exp_raw }
+    let raw: u64 = retry.base_delay_ms
+    for _i in 0..exp {
+        if raw >= retry.max_delay_ms {
+            raw = retry.max_delay_ms
+        } else if raw > retry.max_delay_ms / 2 {
+            raw = retry.max_delay_ms
+        } else {
+            raw = raw * 2
+        }
+    }
+    let capped: u64 = if raw > retry.max_delay_ms { retry.max_delay_ms } else { raw }
+    let span: u64 = capped / 4 + 1
+    let jitter: u64 = std.rand.splitmix_mix(seed) % span
+    let total: u64 = capped + jitter
+    if total > retry.max_delay_ms { retry.max_delay_ms } else { total }
+}

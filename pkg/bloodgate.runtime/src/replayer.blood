@@ -1,0 +1,14 @@
+namespace bloodgate.runtime
+
+/// Offline replay: parse + verify + fold a WAL without handlers, clocks,
+/// or randomness. Produces the identical snapshot to the live run (INV-5).
+pub fn replay_wal(spec: bloodgate.core.WorkflowSpec, wal_path: str, want_run_id: str) -> bloodgate.core.RunSnapshot needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bloodgate.journal.JournalError, bloodgate.core.CoreError } {
+    let parsed = bloodgate.journal.load_wal_readonly(wal_path)?
+    bloodgate.journal.replay_events(spec, parsed.events, want_run_id)?
+}
+
+/// Replay from in-memory WAL text (tests and `inspect`-style tooling).
+pub fn replay_wal_text(spec: bloodgate.core.WorkflowSpec, text: str, want_run_id: str) -> bloodgate.core.RunSnapshot fails { bloodgate.journal.JournalError, bloodgate.core.CoreError } {
+    let parsed = bloodgate.journal.parse_wal(text)?
+    bloodgate.journal.replay_events(spec, parsed.events, want_run_id)?
+}

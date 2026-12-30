@@ -1,0 +1,118 @@
+namespace bloodgate.runtime
+
+priv fn tspec(id: str, kind: str, deps: Vec<str>, attempts: u64, base: u64, max_delay: u64) -> bloodgate.core.TaskSpec {
+    bloodgate.core.TaskSpec {
+        id: id.clone()
+        kind: kind.clone()
+        deps: deps.clone()
+        caps: Vec.new<bloodgate.core.Cap>()
+        retry: bloodgate.core.RetrySpec { max_attempts: attempts, base_delay_ms: base, max_delay_ms: max_delay }
+        timeout_ms: 0
+        payload: "p-$id"
+    }
+}
+
+priv fn diamond() -> bloodgate.core.WorkflowSpec {
+    bloodgate.core.WorkflowSpec {
+        schema_version: 1
+        name: "etl_minimal"
+        declared_caps: [bloodgate.core.Cap.Clock].to_vec()
+        tasks: [
+            tspec("extract", "noop", Vec.new<str>(), 2, 50, 200),
+            tspec("transform_a", "transform", ["extract"].to_vec(), 1, 0, 0),
+            tspec("transform_b", "transform", ["extract"].to_vec(), 1, 0, 0),
+            tspec("emit", "emit", ["transform_a", "transform_b"].to_vec(), 3, 100, 500)
+        ].to_vec()
+    }
+}
+
+test "backoff is bounded and overflow-safe" {
+    let retry = bloodgate.core.RetrySpec { max_attempts: 100, base_delay_ms: 1000, max_delay_ms: 5000 }
+    let d1 = compute_delay_ms(retry, 1, 42)
+    assert d1 >= 1000 && d1 <= 5000
+    let d_big = compute_delay_ms(retry, 100, 42)
+    assert d_big <= 5000
+    let zero = compute_delay_ms(bloodgate.core.RetrySpec { max_attempts: 3, base_delay_ms: 0, max_delay_ms: 0 }, 3, 7)
+    assert zero == 0
+    let capped = compute_delay_ms(bloodgate.core.RetrySpec { max_attempts: 5, base_delay_ms: 100, max_delay_ms: 150 }, 10, 7)
+    assert capped <= 150
+}
+
+test "happy diamond live run equals offline replay" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let spec = diamond()
+        let live = run_workflow(spec.clone(), "run-1", "strict_default", "run.wal")?
+        assert live.run_state == .Succeeded { finished_at_ms: 0 }
+        assert live.tasks.len() == 4
+        assert live.tasks[0].commits == 1
+        let replayed = replay_wal(spec.clone(), "run.wal", "run-1")?
+        assert replayed == live
+        // INV-3 ordering: first TaskStarted precedes first TaskSucceeded.
+        let text = bloodgate.journal.read_wal_text("run.wal")?
+        let parsed = bloodgate.journal.parse_wal(text)?
+        assert parsed.events.len() == live.last_seq
+        assert bloodgate.core.event_kind_name(parsed.events[1].clone()) == "TaskStarted"
+        assert bloodgate.core.event_kind_name(parsed.events[2].clone()) == "TaskSucceeded"
+    }
+}
+
+test "fail_once retries with recorded ready_at then succeeds" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let spec = bloodgate.core.WorkflowSpec {
+            schema_version: 1
+            name: "retry_wf"
+            declared_caps: Vec.new<bloodgate.core.Cap>()
+            tasks: [tspec("flaky", "fail_once", Vec.new<str>(), 2, 40, 400)].to_vec()
+        }
+        let live = run_workflow(spec.clone(), "run-2", "strict_default", "retry.wal")?
+        assert bloodgate.core.task_state_name(live.tasks[0].state) == "Succeeded"
+        assert live.tasks[0].commits == 1
+        let replayed = replay_wal(spec.clone(), "retry.wal", "run-2")?
+        assert replayed == live
+        let text = bloodgate.journal.read_wal_text("retry.wal")?
+        let parsed = bloodgate.journal.parse_wal(text)?
+        assert bloodgate.core.event_kind_name(parsed.events[2].clone()) == "TaskRetryScheduled"
+    }
+}
+
+test "always_fail exhausts attempts and cascades skips" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let spec = bloodgate.core.WorkflowSpec {
+            schema_version: 1
+            name: "cascade_wf"
+            declared_caps: Vec.new<bloodgate.core.Cap>()
+            tasks: [
+                tspec("bad", "always_fail", Vec.new<str>(), 2, 10, 100),
+                tspec("mid", "noop", ["bad"].to_vec(), 1, 0, 0),
+                tspec("leaf", "noop", ["mid"].to_vec(), 1, 0, 0)
+            ].to_vec()
+        }
+        let live = run_workflow(spec.clone(), "run-3", "strict_default", "cascade.wal")?
+        assert bloodgate.core.run_state_name(live.run_state) == "Failed"
+        assert bloodgate.core.task_state_name(live.tasks[0].state) == "Failed"
+        assert live.tasks[1].state == .Skipped
+        assert live.tasks[2].state == .Skipped
+        let replayed = replay_wal(spec.clone(), "cascade.wal", "run-3")?
+        assert replayed == live
+    }
+}
+
+test "replaying against modified workflow fails digest check" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let spec = diamond()
+        let _live = run_workflow(spec.clone(), "run-4", "strict_default", "drift.wal")?
+        let mut_spec = diamond()
+        mut_spec.name = "other_name"
+        let r = try { replay_wal(mut_spec, "drift.wal", "run-4")?; false } catch { bloodgate.journal.JournalError.WorkflowDigestMismatch { .. } => true, e => fail e }
+        assert r
+    }
+}
+
+test "resume of completed run is a no-op" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let spec = diamond()
+        let first = run_workflow(spec.clone(), "run-5", "strict_default", "done.wal")?
+        let second = run_workflow(spec.clone(), "run-5", "strict_default", "done.wal")?
+        assert second == first
+    }
+}

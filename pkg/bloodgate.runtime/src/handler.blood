@@ -1,0 +1,41 @@
+namespace bloodgate.runtime
+
+/// Deterministic built-in task handlers (v1, no `.Process` / `.Net`).
+/// Returns the raw output string on success (the runner digests it with
+/// CRC32-C for `TaskSucceeded.output_digest`) or a failure reason.
+/// Kinds: `noop`, `transform`, `emit`, `fail_once`, `always_fail`.
+pub fn exec_task(task: bloodgate.core.TaskSpec, attempt: u64, idem_key: str) -> Result<str, str> {
+    if task.kind == "noop" {
+        return .Ok(task.payload.clone())
+    }
+    if task.kind == "transform" {
+        return .Ok(transform_text(task.payload.clone()))
+    }
+    if task.kind == "emit" {
+        return .Ok("${task.id}|$idem_key|${task.payload}")
+    }
+    if task.kind == "fail_once" {
+        if attempt == 1 {
+            return .Err("fail_once_attempt_1")
+        }
+        return .Ok("recovered:$idem_key")
+    }
+    if task.kind == "always_fail" {
+        return .Err("always_fail")
+    }
+    .Err("unknown_kind:${task.kind}")
+}
+
+/// ASCII-uppercase transform (deterministic demo transformation).
+pub fn transform_text(payload: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..payload.len() {
+        let b = payload.byte(i)
+        if b >= 97 && b <= 122 {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}

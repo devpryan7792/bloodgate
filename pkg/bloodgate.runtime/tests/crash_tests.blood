@@ -1,0 +1,82 @@
+namespace bloodgate.runtime
+
+priv fn crash_spec() -> bloodgate.core.WorkflowSpec {
+    bloodgate.core.WorkflowSpec {
+        schema_version: 1
+        name: "crash_wf"
+        declared_caps: Vec.new<bloodgate.core.Cap>()
+        tasks: [
+            bloodgate.core.TaskSpec {
+                id: "a"
+                kind: "noop"
+                deps: Vec.new<str>()
+                caps: Vec.new<bloodgate.core.Cap>()
+                retry: bloodgate.core.RetrySpec { max_attempts: 2, base_delay_ms: 10, max_delay_ms: 100 }
+                timeout_ms: 0
+                payload: "hello"
+            }
+        ].to_vec()
+    }
+}
+
+test "crash after TaskStarted interrupts then retries to success" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let spec = crash_spec()
+        let digest = bloodgate.journal.workflow_digest(spec.clone())
+        let ev1 = bloodgate.core.WalEvent.RunCreated { seq: 1, run_id: "run-crash", workflow_name: "crash_wf", workflow_digest: digest.clone(), policy_name: "strict_default", created_at_ms: 0 }
+        let ev2 = bloodgate.core.WalEvent.TaskStarted { seq: 2, task_id: "a", attempt: 1, idempotency_key: "run-crash:a:1", started_at_ms: 0 }
+        bloodgate.journal.append_event("crash.wal", ev1)?
+        bloodgate.journal.append_event("crash.wal", ev2)?
+        // Simulate process restart: a fresh run_workflow call resumes the WAL.
+        let live = run_workflow(spec.clone(), "run-crash", "strict_default", "crash.wal")?
+        assert bloodgate.core.task_state_name(live.tasks[0].state) == "Succeeded"
+        assert live.tasks[0].commits == 1
+        let replayed = replay_wal(spec.clone(), "crash.wal", "run-crash")?
+        assert replayed == live
+        let text = bloodgate.journal.read_wal_text("crash.wal")?
+        let parsed = bloodgate.journal.parse_wal(text)?
+        assert bloodgate.core.event_kind_name(parsed.events[2].clone()) == "TaskInterrupted"
+    }
+}
+
+test "crash on final attempt interrupts to Failed and skips dependents" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let mut_spec = crash_spec()
+        mut_spec.tasks[0].retry = bloodgate.core.RetrySpec { max_attempts: 1, base_delay_ms: 0, max_delay_ms: 0 }
+        let dependent = bloodgate.core.TaskSpec {
+            id: "b"
+            kind: "noop"
+            deps: ["a"].to_vec()
+            caps: Vec.new<bloodgate.core.Cap>()
+            retry: bloodgate.core.RetrySpec { max_attempts: 1, base_delay_ms: 0, max_delay_ms: 0 }
+            timeout_ms: 0
+            payload: ""
+        }
+        mut_spec.tasks.push(dependent)
+        let digest = bloodgate.journal.workflow_digest(mut_spec.clone())
+        let ev1 = bloodgate.core.WalEvent.RunCreated { seq: 1, run_id: "run-dead", workflow_name: "crash_wf", workflow_digest: digest.clone(), policy_name: "strict_default", created_at_ms: 0 }
+        let ev2 = bloodgate.core.WalEvent.TaskStarted { seq: 2, task_id: "a", attempt: 1, idempotency_key: "run-dead:a:1", started_at_ms: 0 }
+        bloodgate.journal.append_event("dead.wal", ev1)?
+        bloodgate.journal.append_event("dead.wal", ev2)?
+        let live = run_workflow(mut_spec.clone(), "run-dead", "strict_default", "dead.wal")?
+        assert bloodgate.core.task_state_name(live.tasks[0].state) == "Failed"
+        assert live.tasks[1].state == .Skipped
+        assert bloodgate.core.run_state_name(live.run_state) == "Failed"
+        let replayed = replay_wal(mut_spec.clone(), "dead.wal", "run-dead")?
+        assert replayed == live
+    }
+}
+
+test "torn tail mid-resume truncates and completes cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let spec = crash_spec()
+        let _live = run_workflow(spec.clone(), "run-torn", "strict_default", "torn.wal")?
+        let text0 = bloodgate.journal.read_wal_text("torn.wal")?
+        let mut_text = text0.clone()
+        mut_text.push("BG1|99|partial-write")
+        bloodgate.journal.write_wal_text("torn.wal", mut_text)?
+        let replayed = replay_wal(spec.clone(), "torn.wal", "run-torn")?
+        assert bloodgate.core.run_state_name(replayed.run_state) == "Succeeded"
+        assert replayed == _live
+    }
+}
