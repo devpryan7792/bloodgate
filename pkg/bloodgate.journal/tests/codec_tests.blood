@@ -1,0 +1,44 @@
+namespace bloodgate.journal
+
+priv fn sample_events() -> Vec<bloodgate.core.WalEvent> {
+    [
+        bloodgate.core.WalEvent.RunCreated { seq: 1, run_id: "run-1", workflow_name: "etl", workflow_digest: "ABCD1234", policy_name: "strict_default", created_at_ms: 1000 },
+        bloodgate.core.WalEvent.TaskStarted { seq: 2, task_id: "extract", attempt: 1, idempotency_key: "run-1:extract:1", started_at_ms: 1001 },
+        bloodgate.core.WalEvent.TaskSucceeded { seq: 3, task_id: "extract", attempt: 1, output_digest: "00FF00FF", finished_at_ms: 1042 },
+        bloodgate.core.WalEvent.TaskRetryScheduled { seq: 4, task_id: "extract", attempt: 1, next_attempt: 2, ready_at_ms: 1100, reason: "boom" },
+        bloodgate.core.WalEvent.TaskInterrupted { seq: 5, task_id: "extract", attempt: 2, detected_at_ms: 1200 },
+        bloodgate.core.WalEvent.TaskFailed { seq: 6, task_id: "extract", attempt: 2, reason: "dead", finished_at_ms: 1300 },
+        bloodgate.core.WalEvent.TaskSkipped { seq: 7, task_id: "emit", cause_task_id: "extract" },
+        bloodgate.core.WalEvent.RunCompleted { seq: 8, finished_at_ms: 1400 },
+        bloodgate.core.WalEvent.RunFailed { seq: 9, failed_task_id: "extract", finished_at_ms: 1500 }
+    ].to_vec()
+}
+
+test "every WalEvent variant round-trips through one frame" {
+    for ev in sample_events() {
+        let frame = encode_frame(ev.clone())
+        assert frame.starts_with("BG1|")
+        assert frame.ends_with("\n")
+        let line = frame.trim()
+        let back = decode_line(line, 1)?
+        assert back == ev
+    }
+}
+
+test "frame crc field matches payload crc" {
+    let ev = sample_events()[1].clone()
+    let frame = encode_frame(ev)
+    let json = std.json.encode<bloodgate.core.WalEvent>(sample_events()[1].clone())
+    assert frame_crc(frame.trim()) == crc32c_hex(std.bytes.of_str(json))
+}
+
+test "bad crc rejected" {
+    let r = try { decode_line("BG1|1|00000000|{\"RunCreated\":{}}", 1)?; false } catch { JournalError.BadCrc { .. } => true, e => fail e }
+    assert r
+}
+
+test "bad magic rejected" {
+    let line = "BG2|1|00000000|{}"
+    let r = try { decode_line(line, 1)?; false } catch { JournalError.BadMagic { .. } => true, e => fail e }
+    assert r
+}

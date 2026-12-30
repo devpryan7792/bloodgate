@@ -1,0 +1,41 @@
+namespace bloodgate.journal
+
+/// CRC32-C (Castagnoli, reflected poly `0x82F63B78`) over raw bytes.
+/// Pure: no `needs`, no `fails`. Reference vector: CRC32C("123456789")
+/// is `0xE3069283`.
+pub fn crc32c(bytes: [u8]) -> u32 {
+    let crc: u32 = 4294967295
+    for b in bytes {
+        let mut_crc: u32 = crc ^ b.to_u32()
+        for _bit in 0..8 {
+            if mut_crc & 1 == 1 {
+                mut_crc = (mut_crc >> 1) ^ 2197175160
+            } else {
+                mut_crc = mut_crc >> 1
+            }
+        }
+        crc = mut_crc
+    }
+    crc ^ 4294967295
+}
+
+priv fn hex_nibble(nibble: u32) -> u8 {
+    if nibble < 10 {
+        (48 + nibble).to_u8()
+    } else {
+        (55 + nibble).to_u8()
+    }
+}
+
+/// CRC32-C as exactly 8 uppercase hex chars (zero-padded).
+pub fn crc32c_hex(bytes: [u8]) -> str {
+    let value = crc32c(bytes)
+    let out = std.bytes.Bytes.new()
+    let shifts: Vec<u32> = [28u32, 24, 20, 16, 12, 8, 4, 0].to_vec()
+    for shift in shifts.clone() {
+        let nibble = (value >> shift) & 15
+        out.push_byte(hex_nibble(nibble))
+    }
+    let text = out.to_str() ?? "00000000"
+    text
+}

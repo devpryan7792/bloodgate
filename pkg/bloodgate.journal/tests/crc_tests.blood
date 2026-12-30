@@ -1,0 +1,19 @@
+namespace bloodgate.journal
+
+test "crc32c RFC vector" {
+    let bytes = std.bytes.of_str("123456789")
+    assert crc32c(bytes.clone()) == 3808858755
+    assert crc32c_hex(bytes) == "E3069283"
+}
+
+test "crc32c empty input is zero padded" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert crc32c(empty.clone()) == 0
+    assert crc32c_hex(empty) == "00000000"
+}
+
+test "crc32c changes with one flipped byte" {
+    let a = crc32c(std.bytes.of_str("hello-world"))
+    let b = crc32c(std.bytes.of_str("hello-worlD"))
+    assert a != b
+}

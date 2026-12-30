@@ -1,0 +1,89 @@
+namespace bloodgate.journal
+
+/// WAL framing errors. A bad **final** frame is a torn tail (handled by
+/// recovery, not raised here); a bad interior frame fails hard (INV-7).
+@derive(Show)
+pub enum JournalError {
+    BadMagic { line_no: u64 }
+    BadCrc { line_no: u64, expected: str, got: str }
+    BadJson { line_no: u64, reason: str }
+    CorruptInteriorFrame { line_no: u64, reason: str }
+    SequenceMismatch { expected: u64, got: u64, line_no: u64 }
+    WorkflowDigestMismatch { wal_digest: str, spec_digest: str }
+    RunIdMismatch { wal_run_id: str, want_run_id: str }
+}
+
+/// Short stable label for a journal error (for interior-corruption reasons).
+pub fn journal_error_name(err: JournalError) -> str {
+    match err {
+        .BadMagic { .. } => "BadMagic"
+        .BadCrc { .. } => "BadCrc"
+        .BadJson { .. } => "BadJson"
+        .CorruptInteriorFrame { .. } => "CorruptInteriorFrame"
+        .SequenceMismatch { .. } => "SequenceMismatch"
+        .WorkflowDigestMismatch { .. } => "WorkflowDigestMismatch"
+        .RunIdMismatch { .. } => "RunIdMismatch"
+    }
+}
+
+/// CRC32-C hex digest of the canonical JSON encoding of a workflow spec.
+/// Stored in `RunCreated.workflow_digest` as a drift guard (not security).
+pub fn workflow_digest(spec: bloodgate.core.WorkflowSpec) -> str {
+    let json = std.json.encode<bloodgate.core.WorkflowSpec>(spec)
+    crc32c_hex(std.bytes.of_str(json.clone()))
+}
+
+/// Encode one event as a `BG1|<seq>|<crc32c_hex>|<json>\n` frame line.
+pub fn encode_frame(ev: bloodgate.core.WalEvent) -> str {
+    let json = std.json.encode<bloodgate.core.WalEvent>(ev.clone())
+    let crc = crc32c_hex(std.bytes.of_str(json.clone()))
+    let seq = bloodgate.core.event_seq(ev)
+    "BG1|$seq|$crc|$json\n"
+}
+
+priv fn find_from(text: str, needle: str, from: u64, line_no: u64) -> u64 fails { JournalError } {
+    let found = try { text.find_from(needle.clone(), from)? } catch { e => fail .BadMagic { line_no } }
+    found
+}
+
+/// CRC field of a frame line, or `""` when the header is malformed.
+pub fn frame_crc(line: str) -> str {
+    let parts = line.split("|")
+    if parts.len() >= 3 {
+        parts[2].clone()
+    } else {
+        ""
+    }
+}
+
+/// Decode one frame line (with or without trailing newline content stripped
+/// by the caller). Verifies magic, CRC over the JSON payload, payload JSON,
+/// and header/payload sequence agreement.
+pub fn decode_line(line: str, line_no: u64) -> bloodgate.core.WalEvent fails { JournalError } {
+    let i1 = try { line.find("|")? } catch { e => fail .BadMagic { line_no } }
+    let i2 = find_from(line, "|", i1 + 1, line_no)?
+    let i3 = find_from(line, "|", i2 + 1, line_no)?
+    let magic = line[0..i1]
+    if magic != "BG1" {
+        fail .BadMagic { line_no }
+    }
+    let seq_text = line[i1 + 1..i2]
+    let seq: u64 = try { std.num.parse_u64(seq_text)? } catch { e => fail .BadJson { line_no, reason: "bad seq field" } }
+    let crc_text = line[i2 + 1..i3]
+    let json_text = line[i3 + 1..line.len()]
+    let computed = crc32c_hex(std.bytes.of_str(json_text.clone()))
+    if computed != crc_text {
+        fail .BadCrc { line_no, expected: computed.clone(), got: crc_text.clone() }
+    }
+    let ev: bloodgate.core.WalEvent = try { std.json.decode<bloodgate.core.WalEvent>(json_text)? } catch { e => fail .BadJson { line_no, reason: "$e" } }
+    let payload_seq = bloodgate.core.event_seq(ev.clone())
+    if payload_seq != seq {
+        fail .SequenceMismatch { expected: seq, got: payload_seq, line_no }
+    }
+    ev
+}
+
+/// Result-returning decode (for recovery classification without `fail` plumbing).
+pub fn try_decode_line(line: str, line_no: u64) -> Result<bloodgate.core.WalEvent, JournalError> {
+    try decode_line(line, line_no)
+}

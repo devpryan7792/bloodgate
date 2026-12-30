@@ -1,0 +1,110 @@
+namespace bloodgate.journal
+
+/// Outcome of parsing a WAL text: valid events, the exact valid prefix
+/// text (each frame newline-terminated), and torn-tail classification.
+@derive(Eq, Show)
+pub struct ParsedWal {
+    pub events: Vec<bloodgate.core.WalEvent>
+    pub valid_text: str
+    pub torn_tail: bool
+    pub valid_frames: u64
+}
+
+priv fn is_sequence_mismatch(err: JournalError) -> bool {
+    match err {
+        .SequenceMismatch { .. } => true
+        .BadMagic { .. } => false
+        .BadCrc { .. } => false
+        .BadJson { .. } => false
+        .CorruptInteriorFrame { .. } => false
+        .WorkflowDigestMismatch { .. } => false
+        .RunIdMismatch { .. } => false
+    }
+}
+
+/// Parse WAL text per INV-7: bad final frame => torn tail (valid prefix
+/// kept); bad interior frame => `CorruptInteriorFrame`; any sequence
+/// discontinuity => `SequenceMismatch` (hard fail).
+pub fn parse_wal(text: str) -> ParsedWal fails { JournalError } {
+    let events: Vec<bloodgate.core.WalEvent> = Vec.new<bloodgate.core.WalEvent>()
+    let valid_text: str = ""
+    let torn: bool = false
+    if text.is_empty() {
+        return ParsedWal { events, valid_text, torn_tail: false, valid_frames: 0 }
+    }
+    let all_lines = text.split("\n")
+    let frame_lines: Vec<str> = Vec.new<str>()
+    let mut_count: u64 = all_lines.len()
+    if text.ends_with("\n") && mut_count > 0 {
+        mut_count -= 1
+    }
+    for i in 0..mut_count {
+        frame_lines.push(all_lines[i].clone())
+    }
+    let total = frame_lines.len()
+    for i in 0..total {
+        let line_no = i + 1
+        let result = try_decode_line(frame_lines[i].clone(), line_no)
+        match result {
+            .Ok(ev) => {
+                let seq = bloodgate.core.event_seq(ev.clone())
+                if seq != line_no {
+                    fail .SequenceMismatch { expected: line_no, got: seq, line_no }
+                }
+                events.push(ev)
+                valid_text.push(frame_lines[i].clone())
+                valid_text.push("\n")
+            }
+            .Err(err) => {
+                if is_sequence_mismatch(err.clone()) {
+                    fail err
+                }
+                if i + 1 == total {
+                    torn = true
+                } else {
+                    fail .CorruptInteriorFrame { line_no, reason: journal_error_name(err.clone()) }
+                }
+            }
+        }
+    }
+    ParsedWal { events, valid_text, torn_tail: torn, valid_frames: events.len() }
+}
+
+/// Load a WAL from disk, truncating a torn tail back to the valid prefix.
+/// Interior corruption and sequence gaps fail hard (INV-7).
+pub fn load_wal(path: str) -> ParsedWal needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, JournalError } {
+    let text = read_wal_text(path)?
+    let parsed = parse_wal(text)?
+    if parsed.torn_tail {
+        write_wal_text(path, parsed.valid_text.clone())?
+    }
+    parsed
+}
+
+/// Load without mutating the file (offline replay / inspect path).
+pub fn load_wal_readonly(path: str) -> ParsedWal needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, JournalError } {
+    let text = read_wal_text(path)?
+    parse_wal(text)?
+}
+
+/// Verify digest + optional run id against `spec`, then fold events into a
+/// snapshot with the shared pure `apply_event` (INV-5). Pure: no handlers,
+/// no clock, no randomness — the offline replay core.
+pub fn replay_events(spec: bloodgate.core.WorkflowSpec, events: Vec<bloodgate.core.WalEvent>, want_run_id: str) -> bloodgate.core.RunSnapshot fails { bloodgate.core.CoreError, JournalError } {
+    let digest = workflow_digest(spec.clone())
+    if !events.is_empty() {
+        let first = events[0].clone()
+        match first {
+            .RunCreated { workflow_digest: wal_digest, run_id: wal_run_id, .. } => {
+                if wal_digest != digest {
+                    fail .WorkflowDigestMismatch { wal_digest: wal_digest.clone(), spec_digest: digest.clone() }
+                }
+                if !want_run_id.is_empty() && wal_run_id != want_run_id {
+                    fail .RunIdMismatch { wal_run_id: wal_run_id.clone(), want_run_id: want_run_id.clone() }
+                }
+            }
+            _ => {}
+        }
+    }
+    bloodgate.core.fold_events(spec, events)?
+}
